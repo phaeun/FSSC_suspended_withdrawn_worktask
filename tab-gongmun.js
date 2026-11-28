@@ -308,14 +308,14 @@ function collectN() {
 function fillNoticeSelects() {
   ['gn-reason', 'gn-action'].forEach(id => {
     const el = $(id); if (!el) return;
-    const T = TPL[scheme()] || TPL.SUSP || TPL.WITH;
-    const list = T ? (id === 'gn-reason' ? T.info.reasons : T.info.actions) : [];
+    const T = isN(scheme()) ? (TPL[scheme()] || TPL.SUSP || TPL.WITH) : (TPL.SUSP || TPL.WITH);
+    const list = T && T.info && T.info.reasons ? (id === 'gn-reason' ? T.info.reasons : T.info.actions) : [];
     const cur = el.value;
     el.innerHTML = '<option value="">선택 안 함</option>' + list.map(x => `<option value="${esc(x)}">${esc(x)}</option>`).join('');
     el.value = list.indexOf(cur) >= 0 ? cur : '';
   });
-  const w = $('gn-writer'), T2 = TPL[scheme()] || TPL.SUSP || TPL.WITH;
-  if (w && !w.value && T2 && T2.info.writer) w.value = T2.info.writer;
+  const w = $('gn-writer'), T2 = isN(scheme()) ? (TPL[scheme()] || TPL.SUSP || TPL.WITH) : (TPL.SUSP || TPL.WITH);
+  if (w && !w.value && T2 && T2.info && T2.info.writer) w.value = T2.info.writer;
 }
 
 // ───────────────────────── Word 만들기 ─────────────────────────

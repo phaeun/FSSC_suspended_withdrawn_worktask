@@ -241,11 +241,11 @@ function renderTbl(tbl, ctx) {
       const shd = kids(pr, 'shd')[0], fill = shd ? shd.getAttributeNS(W, 'fill') : '';
       const va = kids(pr, 'vAlign')[0];
       const inner = Array.prototype.map.call(tc.children, c => c.namespaceURI !== W ? '' : c.localName === 'p' ? renderP(c, ctx) : c.localName === 'tbl' ? renderTbl(c, ctx) : c.localName === 'sdt' ? sdtBlock(c, ctx) : '').join('');
-      return `<td colspan="${span}" style="width:${w}px;${bd}padding:0 7.2px;vertical-align:${va && val(va) === 'center' ? 'middle' : 'top'};${fill && fill !== 'auto' ? `background:#${fill};` : ''}">${inner}</td>`;
+      return `<td colspan="${span}" style="box-sizing:border-box;width:${w}px;${bd}padding:0 7.2px;vertical-align:${va && val(va) === 'center' ? 'middle' : 'top'};${fill && fill !== 'auto' ? `background:#${fill};` : ''}">${inner}</td>`;
     });
     return `<tr style="${trh ? `height:${px(parseInt(trh.getAttributeNS(W, 'val'), 10))}px` : ''}">${cells.join('')}</tr>`;
   });
-  return `<table class="gn-t" style="width:${total}px;margin-left:${indPx}px"><tbody>${rows.join('')}</tbody></table>`;
+  return `<table class="gn-t" style="width:${total}px;margin-left:${indPx}px"><colgroup>${grid.map(g => `<col style="width:${g}px">`).join('')}</colgroup><tbody>${rows.join('')}</tbody></table>`;
 }
 function sdtBlock(sdt, ctx) {
   const sc = kids(sdt, 'sdtContent')[0]; if (!sc) return '';
@@ -427,7 +427,7 @@ export function fillNotice(xml, k, v) {
   section(/^\s*따라서\s*하기의\s*활동/, v.action, v.actionEtc);
   // 5) 아래 표: 관리번호 / 작성자 / 장소 및 날짜
   const tB = tbls[tbls.length - 1];
-  { const tr = must(rowOf(tB, /^관리번호/), '관리번호'), p = cellParas(tr)(1)[0]; clearRuns(p); p.appendChild(mkRun(doc, null, v.mgmtNo)); }
+  { const tr = must(rowOf(tB, /^관리번호/), '관리번호'), p = cellParas(tr)(1)[0], rp = firstRPr(p) || firstRPr(cellParas(tr)(0)[0]); clearRuns(p); p.appendChild(mkRun(doc, rp, v.mgmtNo)); }
   { const tr = must(rowOf(tB, /^작성자/), '작성자'), p = cellParas(tr)(1)[0], rp = firstRPr(p); clearRuns(p); p.appendChild(mkRun(doc, rp, v.writer)); }
   { const tr = must(rowOf(tB, /^장소/), '장소 및 날짜'), p = cellParas(tr)(2)[0]; if (!replaceSdt(doc, p, 0, v.docDate)) throw new Error('장소 및 날짜 입력칸을 찾지 못했습니다.'); }
   let out = new XMLSerializer().serializeToString(doc);
