@@ -2,6 +2,7 @@
 
 import {FSCache, LS, TODAY, addLog, curSubTab, ddayChip, diff, findEmail, fmt, fsscRaw, getChecks, getEmails, getIgcStore, getLogs, getOverrides, getSchedules, hydrateMailingRawData, hydrateRawData, isOverseasCountry, jobRaw, mergeAndRender, merged, normalizeStatus, parseDate, readXlsx, renderMiniCalHtml, renderScheduleHtml, saveChecks, saveEmails, saveOverrides, saveSchedules, setCurSubTab, setShowHidden, setTxt, showHidden, statusChip} from './core.js';
 import {renderMailingTab} from './tab-mailing.js';
+import {initGongmunPage} from './tab-gongmun.js';
 import {renderMonthRows, renderReqRows, toggleMonthSort} from './tab-expiry.js';
 import {renderSuspendRows, toggleUrgentDdayOnly, toggleUrgentSort} from './tab-urgent.js';
 import {isSamePartner, renderRevokeRows, selectRevokeFilter, toggleRevokeDropdown} from './tab-revoke.js';
@@ -987,6 +988,7 @@ export function goTab(id,el){
   if(id==='notice')initNoticePage();
   if(id==='calc')initCalcPage();
   if(id==='log')renderLogPanel();
+  if(id==='gongmun')initGongmunPage();
 }
 
 export function goTabById(id){goTab(id,null);}

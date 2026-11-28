@@ -6,11 +6,14 @@
 <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
 <meta http-equiv="Pragma" content="no-cache">
 <meta http-equiv="Expires" content="0">
-<title>정지/취소 업무 관리</title>
+<title>식품팀 업무 보조 대시보드</title>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <script src="https://www.gstatic.com/firebasejs/8.10.1/firebase-app.js"></script>
 <script src="https://www.gstatic.com/firebasejs/8.10.1/firebase-firestore.js"></script>
 <script src="https://www.gstatic.com/firebasejs/8.10.1/firebase-auth.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
 <script src="https://alcdn.msauth.net/browser/2.38.3/js/msal-browser.min.js"></script>
 <script>
 // Outlook(Microsoft Graph) 메일 발송 연동 설정
@@ -338,7 +341,7 @@ body.light .mini-cell.today-mini{background:#fff7f0}
 <body>
 <div id="login-screen" style="display:flex;position:fixed;inset:0;z-index:10000;background:var(--bg,#0f1923);align-items:center;justify-content:center;flex-direction:column">
   <div style="background:var(--panel,#162433);border:1px solid var(--border,#24344a);border-radius:12px;padding:32px;width:320px;max-width:90vw;display:flex;flex-direction:column;gap:12px">
-    <div style="font-size:16px;font-weight:700;color:var(--text,#dce8f0);margin-bottom:4px">정지/취소 업무 관리 로그인</div>
+    <div style="font-size:16px;font-weight:700;color:var(--text,#dce8f0);margin-bottom:4px">식품팀 업무 보조 대시보드 로그인</div>
     <input id="login-email" type="email" placeholder="이메일" style="padding:9px 10px;border-radius:6px;border:1px solid var(--border,#24344a);background:var(--panel2,#1c2f42);color:var(--text,#dce8f0);font-size:13px" onkeydown="if(event.key==='Enter')doLogin()">
     <input id="login-pw" type="password" placeholder="비밀번호" style="padding:9px 10px;border-radius:6px;border:1px solid var(--border,#24344a);background:var(--panel2,#1c2f42);color:var(--text,#dce8f0);font-size:13px" onkeydown="if(event.key==='Enter')doLogin()">
     <button id="login-btn" onclick="doLogin()" style="padding:10px;border-radius:6px;border:none;background:var(--accent,#e8732a);color:#fff;font-weight:600;font-size:13px;cursor:pointer">로그인</button>
@@ -353,7 +356,7 @@ body.light .mini-cell.today-mini{background:#fff7f0}
 </div>
 
 <div class="topbar">
-  <div class="topbar-title">정지/취소 <span>업무 관리</span></div>
+  <div class="topbar-title">식품팀 <span>업무 보조 대시보드</span></div>
   <div class="todaylbl" id="lbl-today"></div>
   <div class="sep"></div>
   <span class="ustate" id="lbl-fssc">FSSC 없음</span>
@@ -382,6 +385,7 @@ body.light .mini-cell.today-mini{background:#fff7f0}
   <div class="tab" data-page="notice" onclick="goTab('notice',this)" draggable="true">📢 단톡 공지 생성기</div>
   <div class="tab" data-page="calc" onclick="goTab('calc',this)" draggable="true">💰 수익보고 (계산기)</div>
   <div class="tab" data-page="log" onclick="goTab('log',this)" draggable="true">📋 기록</div>
+  <div class="tab" data-page="gongmun" onclick="goTab('gongmun',this)" draggable="true">📝 공문 만들기</div>
 </div>
 
 <!-- 대시보드 -->
@@ -705,6 +709,11 @@ body.light .mini-cell.today-mini{background:#fff7f0}
   <div style="max-width:1100px">
     <div id="log-body"></div>
   </div>
+</div>
+
+<!-- 공문 만들기 -->
+<div class="page" id="page-gongmun">
+  <div id="gm-root"></div>
 </div>
 
 <div class="mbg" id="modal" onclick="if(event.target===this)closeModal()">
