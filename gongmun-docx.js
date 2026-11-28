@@ -65,6 +65,7 @@ export async function cutout(src) {
 function readRPr(rPr) {
   const o = {};
   if (!rPr) return o;
+  const rs = kids(rPr, 'rStyle')[0]; if (rs) o.rStyle = val(rs);
   const on = n => { const e = kids(rPr, n)[0]; return e ? !(val(e) === '0' || val(e) === 'false') : undefined; };
   ['b', 'i', 'strike'].forEach(n => { const v = on(n); if (v !== undefined) o[n] = v; });
   const u = kids(rPr, 'u')[0]; if (u) o.u = val(u) !== 'none';
@@ -94,6 +95,20 @@ function readPPr(pPr) {
   const rp = readRPr(kids(pPr, 'rPr')[0]); if (Object.keys(rp).length) o.markR = rp;
   return o;
 }
+// 표 테두리: 변마다 {c: 색, w: 두께(px)} 또는 null(없음)
+function readBorders(tblPr) {
+  const bd = tblPr && kids(tblPr, 'tblBorders')[0];
+  if (!bd) return null;
+  const o = {};
+  ['top', 'left', 'bottom', 'right', 'insideH', 'insideV'].forEach(n => {
+    const e = kids(bd, n)[0]; if (!e) return;
+    const v = e.getAttributeNS(W, 'val');
+    if (v === 'nil' || v === 'none') { o[n] = null; return; }
+    const c = e.getAttributeNS(W, 'color'), sz = parseInt(e.getAttributeNS(W, 'sz'), 10) || 4;
+    o[n] = {c: c && c !== 'auto' ? '#' + c : '#000', w: Math.max(1, Math.round(sz / 8 * 4 / 3))};
+  });
+  return o;
+}
 export function parseStyles(xml) {
   const d = new DOMParser().parseFromString(xml, 'application/xml');
   const map = {}; let defP = null;
@@ -104,7 +119,7 @@ export function parseStyles(xml) {
     const tp = st.getAttributeNS(W, 'type');
     const b = kids(st, 'basedOn')[0];
     const tblPr = kids(st, 'tblPr')[0];
-    map[id] = {type: tp, based: b ? val(b) : null, pPr: readPPr(kids(st, 'pPr')[0]), rPr: readRPr(kids(st, 'rPr')[0]), tblBorders: !!(tblPr && kids(tblPr, 'tblBorders')[0])};
+    map[id] = {type: tp, based: b ? val(b) : null, pPr: readPPr(kids(st, 'pPr')[0]), rPr: readRPr(kids(st, 'rPr')[0]), tblBorders: readBorders(tblPr)};
     if (tp === 'paragraph' && st.getAttributeNS(W, 'default') === '1') defP = id;
   });
   return {map, defP, defR};
@@ -112,8 +127,8 @@ export function parseStyles(xml) {
 function resolveStyle(S, id) {
   const chain = []; let cur = id, n = 0;
   while (cur && S.map[cur] && n++ < 12) { chain.unshift(S.map[cur]); cur = S.map[cur].based; }
-  const o = {pPr: {}, rPr: Object.assign({}, S.defR), tblBorders: false};
-  chain.forEach(s => { Object.assign(o.pPr, s.pPr); Object.assign(o.rPr, s.rPr); if (s.tblBorders) o.tblBorders = true; });
+  const o = {pPr: {}, rPr: Object.assign({}, S.defR), tblBorders: null};
+  chain.forEach(s => { Object.assign(o.pPr, s.pPr); Object.assign(o.rPr, s.rPr); if (s.tblBorders) o.tblBorders = Object.assign({}, o.tblBorders, s.tblBorders); });
   return o;
 }
 
@@ -149,16 +164,20 @@ function renderP(p, ctx, base) {
   const pp = Object.assign({}, st.pPr, readPPr(pPr));
   const prBase = Object.assign({}, st.rPr, base || {});
   const segs = [[]]; let field = null;
+  let maxSz = 0, hasKo = false;
   const addTxt = (txt, rp) => {
     if (!txt) return;
     const sz = rp.sz || 12;
+    if (/\S/.test(txt)) { maxSz = Math.max(maxSz, sz); if (/[\u1100-\u11FF\u3130-\u318F\uAC00-\uD7AF\u4E00-\u9FFF]/.test(txt)) hasKo = true; }
     const css = `font-size:${ptpx(sz)}px;` + (rp.b ? 'font-weight:700;' : '') + (rp.i ? 'font-style:italic;' : '') + (rp.color ? `color:${rp.color};` : '') +
       ((rp.u || rp.strike) ? `text-decoration:${rp.u ? 'underline ' : ''}${rp.strike ? 'line-through' : ''};` : '') + (rp.va === 'superscript' ? 'vertical-align:super;font-size:70%;' : '');
     segs[segs.length - 1].push(`<span style="${css}">${esc(txt)}</span>`);
   };
   const indLpx = px(pp.indL || 0) + (pp.hanging ? -px(pp.hanging) : 0);
   const doRun = r => {
-    const rp = Object.assign({}, prBase, readRPr(kids(r, 'rPr')[0]));
+    const rd = readRPr(kids(r, 'rPr')[0]);
+    const cs = rd.rStyle && ctx.S.map[rd.rStyle] ? ctx.S.map[rd.rStyle].rPr : {};
+    const rp = Object.assign({}, prBase, cs, rd);
     Array.prototype.forEach.call(r.children, c => {
       if (c.namespaceURI === W) {
         const n = c.localName;
@@ -187,7 +206,9 @@ function renderP(p, ctx, base) {
   });
   walk(p);
   const markSz = (pp.markR && pp.markR.sz) || prBase.sz || 12;
-  const lh = pp.lineRule === 'exact' || pp.lineRule === 'atLeast' ? px(pp.line || 0) + 'px' : (((pp.line || 240) / 240) * 1.33).toFixed(3);
+  // Word 실측: 한글(맑은 고딕)이 들어간 줄은 글자 크기의 약 1.78배, 영문만 있으면 약 1.15배
+  const lhSz = maxSz || markSz;
+  const lh = pp.lineRule === 'exact' || pp.lineRule === 'atLeast' ? px(pp.line || 0) + 'px' : (ptpx(lhSz) * (hasKo ? 1.74 : 1.15) * ((pp.line || 240) / 240)).toFixed(2) + 'px';
   let css = `position:relative;font-size:${ptpx(markSz)}px;line-height:${lh};text-align:${pp.jc === 'center' ? 'center' : pp.jc === 'right' ? 'right' : pp.jc === 'both' ? 'justify' : 'left'};` +
     `margin:${px(pp.before || 0)}px 0 ${px(pp.after || 0)}px 0;padding-left:${Math.max(0, indLpx)}px;padding-right:${px(Math.max(0, pp.indR || 0))}px;` +
     (pp.firstLine ? `text-indent:${px(pp.firstLine)}px;` : '') + (pp.bdtop ? `border-top:1px solid ${pp.bdtop};` : '') + (pp.bdbottom ? `border-bottom:1px solid ${pp.bdbottom};` : '');
@@ -203,17 +224,20 @@ function renderP(p, ctx, base) {
 function renderTbl(tbl, ctx) {
   const tp = kids(tbl, 'tblPr')[0], ts = kids(tp, 'tblStyle')[0];
   const st = resolveStyle(ctx.S, ts ? val(ts) : null);
-  const bordered = !!kids(tp, 'tblBorders')[0] || st.tblBorders;
+  const B = Object.assign({}, st.tblBorders, readBorders(tp));
+  const nRows = kids(tbl, 'tr').length;
+  const side = (b) => b ? `${b.w}px solid ${b.c}` : 'none';
   const ind = kids(tp, 'tblInd')[0], indPx = ind ? px(parseInt(ind.getAttributeNS(W, 'w'), 10) || 0) : 0;
   const grid = kids(kids(tbl, 'tblGrid')[0], 'gridCol').map(g => px(parseInt(g.getAttributeNS(W, 'w'), 10)));
   const total = grid.reduce((a, b) => a + b, 0);
-  const bd = bordered ? 'border:1px solid #000;' : '';
-  const rows = kids(tbl, 'tr').map(tr => {
+  const rows = kids(tbl, 'tr').map((tr, ri) => {
     const trh = kids(kids(tr, 'trPr')[0], 'trHeight')[0];
     let gi = 0;
     const cells = kids(tr, 'tc').map(tc => {
       const pr = kids(tc, 'tcPr')[0], gs = kids(pr, 'gridSpan')[0], span = gs ? parseInt(val(gs), 10) : 1;
-      let w = 0; for (let k = 0; k < span; k++) w += grid[gi + k] || 0; gi += span;
+      let w = 0; for (let k = 0; k < span; k++) w += grid[gi + k] || 0;
+      const c0 = gi; gi += span;
+      const bd = `border-top:${side(ri === 0 ? B.top : B.insideH)};border-bottom:${side(ri === nRows - 1 ? B.bottom : B.insideH)};border-left:${side(c0 === 0 ? B.left : B.insideV)};border-right:${side(gi >= grid.length ? B.right : B.insideV)};`;
       const shd = kids(pr, 'shd')[0], fill = shd ? shd.getAttributeNS(W, 'fill') : '';
       const va = kids(pr, 'vAlign')[0];
       const inner = Array.prototype.map.call(tc.children, c => c.namespaceURI !== W ? '' : c.localName === 'p' ? renderP(c, ctx) : c.localName === 'tbl' ? renderTbl(c, ctx) : c.localName === 'sdt' ? sdtBlock(c, ctx) : '').join('');
@@ -389,15 +413,15 @@ export function fillNotice(xml, k, v) {
   [['정지', /인증\s*정지\s*\(정지일/], ['철회', /인증\s*철회\s*\(철회일/], ['축소', /인증\s*축소\s*\(축소일/]].forEach(a => {
     const p = must(ps.filter(q => a[1].test(paraText(q)))[0], '처리 구분 줄(' + a[0] + ')');
     const on = a[0] === v.kind;
-    setCheckbox(p, on); replaceSdt(doc, p, 0, on ? v.actDate : '');
+    setCheckbox(p, on); if (on) replaceSdt(doc, p, 0, v.actDate);   // 선택하지 않은 줄은 양식 그대로 둔다
   });
-  // 4) 사유 / 활동: 고른 것만 남기고 나머지 줄은 삭제
+  // 4) 사유 / 활동: 고른 줄에 체크하고 내용을 넣는다 (고르지 않은 줄은 양식 그대로)
   const section = (headRe, pick, etc) => {
     const hi = ps.findIndex(q => headRe.test(paraText(q)));
     must(hi >= 0, '사유/활동 제목');
     const pSel = ps[hi + 1], pEtc = ps[hi + 2];
-    if (pick) { setCheckbox(pSel, true); replaceSdt(doc, pSel, 0, pick); } else body.removeChild(pSel);
-    if (etc) { setCheckbox(pEtc, true); const rp = firstRPr(pEtc); pEtc.appendChild(mkRun(doc, rp, etc)); } else body.removeChild(pEtc);
+    if (pick) { setCheckbox(pSel, true); replaceSdt(doc, pSel, 0, pick); }
+    if (etc) { setCheckbox(pEtc, true); const rp = firstRPr(pEtc); pEtc.appendChild(mkRun(doc, rp, etc)); }
   };
   section(/^\s*사유는\s*다음/, v.reason, v.reasonEtc);
   section(/^\s*따라서\s*하기의\s*활동/, v.action, v.actionEtc);

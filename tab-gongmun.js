@@ -290,7 +290,7 @@ function collectN() {
     return iso(d);
   };
   v.company = need('gn-company', '조직명'); v.address = need('gn-addr', '주소'); v.phone = need('gn-phone', '연락처');
-  v.standard = need('gn-std', '해당 표준'); v.certNo = need('gn-certno', '인증 번호');
+  v.standard = 'FSSC 22000 V6'; v.certNo = need('gn-certno', '인증 번호');   // 표준은 FSSC 22000 V6 고정
   v.certDate = dt('gn-certdate', '인증서 발행일', null);
   v.actDate = dt('gn-actdate', v.kind + '일', null);
   v.docDate = dt('gn-docdate', '공문 날짜', null);
@@ -461,7 +461,7 @@ function fillDoc(xml, k, v) {
 // 다운로드 기록 → 대시보드 '기록' 탭 (예: 정심식품 · FSSC 심사공문 → PDF 다운로드)
 function logDownload(c, fmt) {
   try {
-    const std = isN(c.k) ? c.v.standard : (c.k === 'FSSC' ? 'FSSC' : 'ISO');
+    const std = isN(c.k) ? 'FSSC' : (c.k === 'FSSC' ? 'FSSC' : 'ISO');
     addLog({nameKo: c.v.company, jobNo: c.v.job || '', fieldLabel: std + ' ' + DOCNAME[c.k], valueLabel: fmt + ' 다운로드'});
   } catch (e) { console.warn('다운로드 기록 실패:', e); }
 }
@@ -610,7 +610,9 @@ function renderNotice(k) {
   const hd = pg.querySelector('.gn-hdr'), bd = pg.querySelector('.gn-body');
   const top = Math.max(pgi.t, pgi.hd + hd.offsetHeight);
   bd.style.top = top + 'px'; bd.style.height = (pgi.h - pgi.b - top) + 'px';
-  overflow = bd.scrollHeight > bd.clientHeight + 1;
+  { const ps = Array.from(bd.querySelectorAll('.gn-p')).filter(p => (p.textContent || '').replace(/[\s\u200b]/g, '')); const lp = ps[ps.length - 1];
+    const br = bd.getBoundingClientRect(), sc = br.width ? br.width / bd.offsetWidth : 1;
+    overflow = !!lp && ((lp.getBoundingClientRect().bottom - br.top) / sc) > bd.clientHeight + 1; }
   if (overflow) warn.textContent = '⚠ 내용이 길어 공문이 한 장을 넘습니다. 주소·사유(기타)의 길이를 줄여 주세요. (넘치는 동안은 파일을 만들 수 없습니다)';
   fitPreview();
 }
@@ -784,6 +786,20 @@ function companyPick() {
   renderPreview();
 }
 
+let docTouched = false;
+// 조직명 → 인증 번호 자동 입력 (대시보드에 불러온 업체 목록 기준)
+let lastAutoNo = '';
+function noticePick() {
+  const q = $('gn-company').value.trim(), h = $('gn-comp-hint');
+  const list = q ? (merged || []).filter(r => r.nameKo === q || r.nameEn === q) : [];
+  const nos = Array.from(new Set(list.map(r => r.certNo).filter(Boolean)));
+  const clr = () => { if (lastAutoNo && $('gn-certno').value === lastAutoNo) { $('gn-certno').value = ''; lastAutoNo = ''; } };
+  if (!list.length) { clr(); h.textContent = '업체를 고르면 인증 번호가 자동으로 채워집니다. 해당 표준은 FSSC 22000 V6로 고정입니다.'; return; }
+  if (!nos.length) { clr(); h.textContent = '대시보드에 이 업체의 인증 번호가 없습니다. 직접 입력해 주세요.'; return; }
+  $('gn-certno').value = nos[0]; lastAutoNo = nos[0];
+  h.textContent = nos.length > 1 ? `인증 번호가 ${nos.length}건 있습니다: ${nos.join(', ')} (첫 번째가 입력됨 — 바꾸려면 인증 번호 칸을 고치세요)` : '인증 번호가 자동으로 입력되었습니다. 확인해 주세요.';
+}
+
 function applyType() {
   const n = isN(scheme());
   $('gm-audit').style.display = n ? 'none' : '';
@@ -866,10 +882,10 @@ function buildUI() {
       <div class="gm-card">
         <h3>인증 정보</h3>
         <div class="gm-g">
-          <div class="gm-f"><label class="gm-l" for="gn-company">조직명</label><input type="text" id="gn-company" list="gm-comp-list" autocomplete="off"></div>
+          <div class="gm-f"><label class="gm-l" for="gn-company">조직명</label><input type="text" id="gn-company" list="gm-comp-list" autocomplete="off">
+            <div class="gm-hint" id="gn-comp-hint">업체를 고르면 인증 번호가 자동으로 채워집니다. 해당 표준은 FSSC 22000 V6로 고정입니다.</div></div>
           <div class="gm-f"><label class="gm-l" for="gn-addr">주소</label><textarea id="gn-addr" style="min-height:40px"></textarea></div>
           <div class="gm-f"><label class="gm-l" for="gn-phone">연락처</label><input type="text" id="gn-phone"></div>
-          <div class="gm-f"><label class="gm-l" for="gn-std">해당 표준</label><input type="text" id="gn-std" list="gn-std-list" placeholder="FSSC 22000 Ver 6"><datalist id="gn-std-list"><option value="FSSC 22000 Ver 6"></option><option value="ISO 22000:2018"></option></datalist></div>
           <div><label class="gm-l" for="gn-certno">인증 번호</label><input type="text" id="gn-certno"></div>
           ${dateF('certdate', '인증서 발행일', '2025-03-04').replace(/gm-certdate/g, 'gn-certdate').replace('gm-h-certdate', 'gn-h-certdate')}
         </div>
@@ -913,6 +929,11 @@ function buildUI() {
   root.addEventListener('input', e => {
     if (e.target.id === 'gm-c-sub') { onNum(e); return; }
     if (e.target.id === 'gm-company') companyPick();
+    if (e.target.id === 'gn-company') noticePick();
+    if (e.target.id === 'gn-docdate') docTouched = true;
+    if (e.target.id === 'gn-actdate' && !docTouched) {   // 공문 날짜는 처리일을 따라감 (직접 고치면 멈춤)
+      const d = parseD($('gn-actdate').value, null, null); if (d) $('gn-docdate').value = iso(d);
+    }
     if (e.target.id && (ids.test(e.target.id) || e.target.id.indexOf('gn-') === 0)) renderPreview();
   });
   root.addEventListener('change', e => { if (e.target.tagName === 'SELECT') renderPreview(); });
