@@ -140,7 +140,10 @@ async function parseTpl(buf, k) {
       } catch (e) { console.warn('워터마크 색 보정 실패:', e); }
     }
     const dan = (await anchors(xml, drels)).filter(a => a.target);
-    if (dan[0]) info.stamp = {src: await imgData(dan[0].target), w: dan[0].w, h: dan[0].h, x: dan[0].x, y: dan[0].y};
+    if (dan[0]) {
+      info.stamp = {src: await imgData(dan[0].target), w: dan[0].w, h: dan[0].h, x: dan[0].x, y: dan[0].y, target: dan[0].target};
+      try { info.stamp.png = await cutout(info.stamp.src); info.stamp.src = info.stamp.png; } catch (e) { console.warn('도장 배경 제거 실패:', e); }
+    }
   } catch (e) { console.warn('공문 양식 이미지 읽기 실패(미리보기에서만 빠짐):', e); }
   return {k, buf, info};
 }
@@ -161,6 +164,26 @@ function duotone(src, hex) {
       for (let i = 0; i < a.length; i += 4) {
         const l = (0.299 * a[i] + 0.587 * a[i + 1] + 0.114 * a[i + 2]) / 255;
         a[i] = rgb[0] * (1 - l) + 255 * l; a[i + 1] = rgb[1] * (1 - l) + 255 * l; a[i + 2] = rgb[2] * (1 - l) + 255 * l;
+      }
+      x.putImageData(d, 0, 0); res(c.toDataURL('image/png'));
+    };
+    im.onerror = rej; im.src = src;
+  });
+}
+
+// 도장 이미지의 흰 배경을 투명하게 만든다 (누끼)
+function cutout(src) {
+  return new Promise((res, rej) => {
+    const im = new Image();
+    im.onload = () => {
+      const c = document.createElement('canvas'); c.width = im.naturalWidth; c.height = im.naturalHeight;
+      const x = c.getContext('2d'); x.drawImage(im, 0, 0);
+      const d = x.getImageData(0, 0, c.width, c.height), a = d.data;
+      for (let i = 0; i < a.length; i += 4) {
+        const dist = 255 - Math.min(a[i], a[i + 1], a[i + 2]);
+        const al = dist <= 14 ? 0 : dist >= 70 ? 255 : Math.round((dist - 14) / 56 * 255);
+        if (al > 0 && al < 255) for (let j = 0; j < 3; j++) a[i + j] = Math.max(0, Math.min(255, Math.round(255 - (255 - a[i + j]) * 255 / al)));
+        a[i + 3] = al;
       }
       x.putImageData(d, 0, 0); res(c.toDataURL('image/png'));
     };
@@ -280,8 +303,12 @@ function collect() {
   if (!r1) miss.push('1단계 심사원');
   if (!D.s2 !== !r2) miss.push('2단계는 시작일과 심사원을 함께 입력하거나 둘 다 비워 주세요');
   if (D.s2 === null && D.e2) miss.push('2단계 시작일');
-  v.dates = ['1단계 : ' + range(D.s1 || null, D.e1 || null)]; v.auditors = ['1단계 : ' + r1 + ' 심사원'];
-  if (D.s2 && r2) { v.dates.push('2단계 : ' + range(D.s2, D.e2 || null)); v.auditors.push('2단계 : ' + r2 + ' 심사원'); }
+  const md = id => { const x = val(id).replace(/\s*m\/?d$/i, ''); if (!x) return null; const n = parseFloat(x); return isFinite(n) && n > 0 ? n.toFixed(1) + 'M/D' : false; };
+  const m1 = md('gm-m1'), m2 = md('gm-m2');
+  if (m1 === null) miss.push('1단계 심사 공수(M/D)'); else if (m1 === false) miss.push('1단계 심사 공수(M/D) 형식');
+  if (D.s2 && r2) { if (m2 === null) miss.push('2단계 심사 공수(M/D)'); else if (m2 === false) miss.push('2단계 심사 공수(M/D) 형식'); }
+  v.dates = ['1단계 : ' + range(D.s1 || null, D.e1 || null) + (m1 ? ' (' + m1 + ')' : '')]; v.auditors = ['1단계 : ' + r1 + ' 심사원'];
+  if (D.s2 && r2) { v.dates.push('2단계 : ' + range(D.s2, D.e2 || null) + (m2 ? ' (' + m2 + ')' : '')); v.auditors.push('2단계 : ' + r2 + ' 심사원'); }
   return {k, v, miss};
 }
 
@@ -378,7 +405,7 @@ function fillDoc(xml, k, v) {
   if (v.mode === 'full' || v.mode === 'total') {
     kids(tbls[1], 'tr').forEach((tr, i) => {
       const key = i === 0 ? null : costKey(k, rowLabel(tr));
-      if (v.mode === 'total' && i > 0 && key !== 'sub' && key !== 'tot') { tbls[1].removeChild(tr); return; }  // Subtotal/Total만 남김
+      if (v.mode === 'total' && i > 0 && key !== 'sub' && key !== 'tot' && !(k === 'FSSC' && i === 1)) { tbls[1].removeChild(tr); return; }  // Subtotal/Total만 남김
       if (!key) return;
       const amt = key === 'sub' ? v.sub : key === 'tot' ? v.tot : v.cost[key];
       setAfter(doc, cellP(tr, 1), 0, 0, won(amt));
@@ -441,6 +468,8 @@ async function downloadWord() {
     const z = await JSZip.loadAsync(TPL[c.k].buf);
     const xml = await z.file('word/document.xml').async('string');
     z.file('word/document.xml', fillDoc(xml, c.k, c.v));
+    const sp = TPL[c.k].info.stamp;
+    if (sp && sp.png && /\.png$/i.test(sp.target) && z.file('word/' + sp.target.replace(/^\.?\//, ''))) z.file('word/' + sp.target.replace(/^\.?\//, ''), sp.png.split(',')[1], {base64: true});
     const blob = await z.generateAsync({type: 'blob', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'});
     saveBlob(blob, fileBase(c) + '.docx');
     say('ok', 'Word 파일을 내려받았습니다.');
@@ -481,7 +510,7 @@ function buildBlocks(k, v) {
   if (v.mode !== 'none') {
     const rows = T.costRows.slice(1).map(r => {
       const key = costKey(k, r.label);
-      if (v.mode === 'total' && key !== 'sub' && key !== 'tot') return '';
+      if (v.mode === 'total' && key !== 'sub' && key !== 'tot' && !(k === 'FSSC' && r === T.costRows[1])) return '';
       const amt = key === 'sub' ? v.sub : key === 'tot' ? v.tot : v.cost[key];
       const isItem = key !== 'sub' && key !== 'tot';
       const note = (key === 'sub' || key === 'tot') ? r.c2 : (v.mode === 'full' && key && v.note[key]) || '';
@@ -669,8 +698,7 @@ function applyMode() {
   updateSum();
 }
 
-// 회사명 → 잡넘버·주소 자동 입력 (대시보드에 불러온 업체 목록 기준)
-let lastAddr = '';
+// 회사명 → 잡넘버 자동 입력 (대시보드에 불러온 업체 목록 기준)
 function refreshCompanyList() {
   const dl = $('gm-comp-list'); if (!dl) return;
   const seen = {}, opts = [];
@@ -685,10 +713,8 @@ function companyPick() {
   if (!list.length) { h.dataset.msg = ''; refreshCompanyList(); return; }
   const jobs = Array.from(new Set(list.map(r => r.jobNo).filter(Boolean)));
   if (jobs.length) $('gm-job').value = jobs[0];
-  const a = list.find(r => r.address), ad = $('gm-addr');
-  if (a && (!ad.value.trim() || ad.value === lastAddr)) { ad.value = a.address; lastAddr = a.address; }
   h.dataset.msg = '1';
-  h.textContent = jobs.length > 1 ? `같은 이름이 ${jobs.length}건 있습니다: ${jobs.join(', ')} (첫 번째가 입력됨 — 잡넘버 칸에서 바꾸세요)` : '잡넘버' + (a ? '·주소' : '') + '가 자동으로 입력되었습니다. 확인해 주세요.';
+  h.textContent = jobs.length > 1 ? `같은 이름이 ${jobs.length}건 있습니다: ${jobs.join(', ')} (첫 번째가 입력됨 — 잡넘버 칸에서 바꾸세요)` : '잡넘버가 자동으로 입력되었습니다. 확인해 주세요.';
   renderPreview();
 }
 
@@ -734,14 +760,16 @@ function buildUI() {
         <div class="gm-stage-h">1단계</div>
         <div class="gm-g">
           ${dateF('s1', '시작일')}${dateF('e1', '종료일 (하루면 비움)')}
+          <div><label class="gm-l" for="gm-m1">심사 공수 (M/D)</label><input type="text" id="gm-m1" placeholder="2.0" autocomplete="off"></div>
           <div class="gm-f"><label class="gm-l" for="gm-r1">심사원 (여러 명은 쉼표로 구분)</label><input type="text" id="gm-r1" placeholder="홍길동"></div>
         </div>
         <div class="gm-stage-h" style="margin-top:12px">2단계 (없으면 비움)</div>
         <div class="gm-g">
           ${dateF('s2', '시작일')}${dateF('e2', '종료일')}
+          <div><label class="gm-l" for="gm-m2">심사 공수 (M/D)</label><input type="text" id="gm-m2" placeholder="1.0" autocomplete="off"></div>
           <div class="gm-f"><label class="gm-l" for="gm-r2">심사원</label><input type="text" id="gm-r2" placeholder="홍길동, 김철수"></div>
         </div>
-        <div class="gm-hint">날짜는 12/7 처럼 월/일만 입력해도 됩니다. 공문에는 항상 2026-12-07 형식으로 나오고, 시작일과 종료일이 같거나 종료일이 비어 있으면 시작일만 표기됩니다.</div>
+        <div class="gm-hint">날짜는 12/7 처럼 월/일만 입력해도 됩니다. 공문에는 항상 2026-12-07 (2.0M/D) 형식으로 나오고, 시작일과 종료일이 같거나 종료일이 비어 있으면 시작일만 표기됩니다.</div>
       </div>
       <div class="gm-btns">
         <button class="tbtn pri" id="gm-pdf" type="button">📄 PDF로 받기</button>
@@ -763,7 +791,7 @@ function buildUI() {
   </div>`;
 
   buildCostRows();
-  const ids = /^gm-(date|docno|company|job|addr|scope|s1|e1|r1|s2|e2|r2)$/;
+  const ids = /^gm-(date|docno|company|job|addr|scope|s1|e1|m1|r1|s2|e2|m2|r2)$/;
   root.addEventListener('input', e => {
     if (e.target.id === 'gm-c-sub') { onNum(e); return; }
     if (e.target.id === 'gm-company') companyPick();
