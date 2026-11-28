@@ -405,6 +405,9 @@ function fillDoc(xml, k, v) {
   if (v.mode === 'full' || v.mode === 'total') {
     kids(tbls[1], 'tr').forEach((tr, i) => {
       const key = i === 0 ? null : costKey(k, rowLabel(tr));
+      if (v.mode === 'total' && k === 'ISO' && key === 'audit') {   // ISO: "ISO 22000:2018"만 쓰고 금액 칸은 비움
+        setAfter(doc, cellP(tr, 0), 0, 0, 'ISO 22000:2018'); setAfter(doc, cellP(tr, 1), 0, 0, ''); done.audit = 1; return;
+      }
       if (v.mode === 'total' && i > 0 && key !== 'sub' && key !== 'tot' && !(k === 'FSSC' && i === 1)) { tbls[1].removeChild(tr); return; }  // Subtotal/Total만 남김
       if (!key) return;
       const amt = key === 'sub' ? v.sub : key === 'tot' ? v.tot : v.cost[key];
@@ -412,7 +415,7 @@ function fillDoc(xml, k, v) {
       if (v.mode === 'full' && v.note[key]) setAfter(doc, cellP(tr, 2), 0, 0, v.note[key]);
       done[key] = 1;
     });
-    const want = v.mode === 'total' ? ['sub', 'tot'] : k === 'FSSC' ? ['admin', 'audit', 'travel', 'sub', 'tot'] : ['audit', 'sub', 'tot'];
+    const want = v.mode === 'total' ? (k === 'ISO' ? ['audit', 'sub', 'tot'] : ['sub', 'tot']) : k === 'FSSC' ? ['admin', 'audit', 'travel', 'sub', 'tot'] : ['audit', 'sub', 'tot'];
     want.forEach(n => { if (!done[n]) throw new Error("비용 표에서 '" + n + "' 행을 찾지 못했습니다."); });
   } else {
     // 비용 표 없이: "비용 정보" 제목 + 비용 표를 삭제하고, 뒤 번호를 하나씩 앞당김
@@ -510,6 +513,7 @@ function buildBlocks(k, v) {
   if (v.mode !== 'none') {
     const rows = T.costRows.slice(1).map(r => {
       const key = costKey(k, r.label);
+      if (v.mode === 'total' && k === 'ISO' && key === 'audit') return `<tr><td class="gm-lb gm-rt gm-bold" style="width:299px">ISO 22000:2018</td><td class="gm-rt gm-bold" style="width:218px"></td><td class="gm-ctr gm-bold"></td></tr>`;
       if (v.mode === 'total' && key !== 'sub' && key !== 'tot' && !(k === 'FSSC' && r === T.costRows[1])) return '';
       const amt = key === 'sub' ? v.sub : key === 'tot' ? v.tot : v.cost[key];
       const isItem = key !== 'sub' && key !== 'tot';
@@ -628,8 +632,9 @@ const CSS = `
 #page-gongmun .gm-btns .tbtn{flex:1;padding:10px 12px;font-size:13px;text-align:center}
 #page-gongmun .gm-msg{font-size:12px;min-height:18px;margin-bottom:10px;line-height:1.5}
 #page-gongmun .gm-msg.err{color:#ff6b6b}#page-gongmun .gm-msg.ok{color:#4caf8a}
-#page-gongmun .gm-tpl{display:flex;align-items:center;gap:8px;margin:6px 0;font-size:12px}
-#page-gongmun .gm-tpl .nm{min-width:120px}
+#page-gongmun .gm-tpls{display:grid;grid-auto-flow:column;grid-auto-columns:1fr;gap:8px}
+#page-gongmun .gm-tpl{display:flex;flex-direction:column;align-items:stretch;gap:6px;padding:8px;border:1px solid var(--border);border-radius:6px;font-size:12px;text-align:center}
+#page-gongmun .gm-tpl .nm{font-weight:700}
 #page-gongmun .gm-st{color:var(--muted)}#page-gongmun .gm-st.on{color:#4caf8a}
 #page-gongmun details summary{cursor:pointer;font-weight:700;font-size:13px}
 #page-gongmun .gm-right{position:sticky;top:64px}
@@ -725,6 +730,14 @@ function buildUI() {
   root.innerHTML = `
   <div class="gm-wrap">
     <div class="gm-left">
+      <details class="gm-card" id="gm-tpl-card">
+        <summary>양식 등록 <span id="gm-tpl-sum" style="font-weight:400;color:var(--muted)"></span></summary>
+        <div class="gm-hint" style="margin-bottom:8px">Word 양식(.docx)을 한 번만 등록하면 팀 전체가 같이 씁니다. 양식은 로그인한 사람만 볼 수 있는 Firestore에 저장되고, 공개 저장소(GitHub)에는 올라가지 않습니다. 양식이 바뀌면 다시 선택해 교체하세요.</div>
+        <div class="gm-tpls">
+        <div class="gm-tpl"><span class="nm">FSSC 22000 Ver 6</span><span class="gm-st" id="gm-st-FSSC">미등록</span><input type="file" id="gm-f-FSSC" accept=".docx" hidden><button class="tbtn" type="button" data-gm-pick="FSSC">파일 선택</button></div>
+        <div class="gm-tpl"><span class="nm">ISO 22000:2018</span><span class="gm-st" id="gm-st-ISO">미등록</span><input type="file" id="gm-f-ISO" accept=".docx" hidden><button class="tbtn" type="button" data-gm-pick="ISO">파일 선택</button></div>
+        </div>
+      </details>
       <div class="gm-card">
         <h3>공문 정보</h3>
         <div class="gm-g">
@@ -776,12 +789,6 @@ function buildUI() {
         <button class="tbtn pri" id="gm-word" type="button">📝 Word로 받기</button>
       </div>
       <div class="gm-msg" id="gm-msg" role="status"></div>
-      <details class="gm-card" id="gm-tpl-card">
-        <summary>양식 등록 <span id="gm-tpl-sum" style="font-weight:400;color:var(--muted)"></span></summary>
-        <div class="gm-hint" style="margin-bottom:8px">Word 양식(.docx)을 한 번만 등록하면 팀 전체가 같이 씁니다. 양식은 로그인한 사람만 볼 수 있는 Firestore에 저장되고, 공개 저장소(GitHub)에는 올라가지 않습니다. 양식이 바뀌면 다시 선택해 교체하세요.</div>
-        <div class="gm-tpl"><span class="nm">FSSC 22000 Ver 6</span><span class="gm-st" id="gm-st-FSSC">미등록</span><input type="file" id="gm-f-FSSC" accept=".docx" hidden><button class="tbtn" type="button" data-gm-pick="FSSC">파일 선택</button></div>
-        <div class="gm-tpl"><span class="nm">ISO 22000:2018</span><span class="gm-st" id="gm-st-ISO">미등록</span><input type="file" id="gm-f-ISO" accept=".docx" hidden><button class="tbtn" type="button" data-gm-pick="ISO">파일 선택</button></div>
-      </details>
     </div>
     <div class="gm-right">
       <div class="gm-prevh">미리보기 · 발행될 공문 모양 (입력하면 바로 바뀝니다)</div>
