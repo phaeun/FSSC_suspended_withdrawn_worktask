@@ -5,6 +5,8 @@
 //   로그인한 사람만 읽기/쓰기)에 저장되어 팀 전체가 같이 쓴다. 코드에는 계좌번호·로고 같은 양식 내용이 들어 있지 않다.
 // - 입력한 업체 정보는 브라우저 안에서만 처리되고 어디에도 저장·전송되지 않는다.
 
+import {merged} from './core.js';
+
 const W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
 const WP = 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing';
 const A = 'http://schemas.openxmlformats.org/drawingml/2006/main';
@@ -130,10 +132,40 @@ async function parseTpl(buf, k) {
       if (an[1]) info.wm = {src: await imgData(an[1].target), w: an[1].w, h: an[1].h};
     }
     const drels = await relMap('word/_rels/document.xml.rels');
+    if (info.wm) {
+      try {
+        const th = zip.file('word/theme/theme1.xml');
+        const tm = th ? /<a:accent1>\s*<a:srgbClr val="([0-9A-Fa-f]{6})"/.exec(await th.async('string')) : null;
+        info.wm.src = await duotone(info.wm.src, tm ? tm[1] : '4F81BD');
+      } catch (e) { console.warn('워터마크 색 보정 실패:', e); }
+    }
     const dan = (await anchors(xml, drels)).filter(a => a.target);
     if (dan[0]) info.stamp = {src: await imgData(dan[0].target), w: dan[0].w, h: dan[0].h, x: dan[0].x, y: dan[0].y};
   } catch (e) { console.warn('공문 양식 이미지 읽기 실패(미리보기에서만 빠짐):', e); }
   return {k, buf, info};
+}
+
+// Word 워터마크는 '이중색조(accent1 어둡게 → 흰색)'로 칠해진다. 미리보기/PDF에서도 같은 색이 나오게 픽셀을 다시 칠한다.
+function duotone(src, hex) {
+  return new Promise((res, rej) => {
+    const im = new Image();
+    im.onload = () => {
+      const c = document.createElement('canvas'); c.width = im.naturalWidth; c.height = im.naturalHeight;
+      const x = c.getContext('2d'); x.drawImage(im, 0, 0);
+      const d = x.getImageData(0, 0, c.width, c.height), a = d.data;
+      const lin = v => { v /= 255; return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); };
+      const unl = v => Math.round(255 * (v <= 0.0031308 ? v * 12.92 : 1.055 * Math.pow(v, 1 / 2.4) - 0.055));
+      let rgb = [0, 2, 4].map(i => parseInt(hex.substr(i, 2), 16)).map(v => unl(lin(v) * 0.45));
+      const mx = Math.max.apply(null, rgb), mn = Math.min.apply(null, rgb), mean = (mx + mn) / 2;
+      rgb = rgb.map(v => Math.max(0, Math.min(255, Math.round(mean + (v - mean) * 1.35))));
+      for (let i = 0; i < a.length; i += 4) {
+        const l = (0.299 * a[i] + 0.587 * a[i + 1] + 0.114 * a[i + 2]) / 255;
+        a[i] = rgb[0] * (1 - l) + 255 * l; a[i + 1] = rgb[1] * (1 - l) + 255 * l; a[i + 2] = rgb[2] * (1 - l) + 255 * l;
+      }
+      x.putImageData(d, 0, 0); res(c.toDataURL('image/png'));
+    };
+    im.onerror = rej; im.src = src;
+  });
 }
 
 async function loadTemplates() {
@@ -183,35 +215,73 @@ function refreshTplUI() {
 }
 
 // ───────────────────────── 입력값 모으기 ─────────────────────────
-const md = s => { const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s || ''); return m ? (+m[2]) + '/' + (+m[3]) : ''; };
+const pad2 = n => String(n).padStart(2, '0');
+const iso = d => d.y + '-' + pad2(d.m) + '-' + pad2(d.d);
+const validD = (y, m, d) => { const t = new Date(y, m - 1, d); return t.getFullYear() === y && t.getMonth() === m - 1 && t.getDate() === d; };
+// 날짜 칸 해석: 2026-12-07 / 2026.12.07 / 20261207 / 12/7 / 12-07 / 1207 → {y,m,d}. 빈칸 null, 해석 불가 false.
+// 연도가 없으면 기준일(ref)의 연도를 쓰되, 기준일보다 tol일 넘게 앞서면 다음 해로 본다 (tol이 null이면 그대로).
+function parseD(str, ref, tol) {
+  const s = String(str || '').trim(); if (!s) return null;
+  let x, y, m, d, full = true;
+  if ((x = /^(\d{4})\s*[-./년]\s*(\d{1,2})\s*[-./월]\s*(\d{1,2})\s*일?$/.exec(s))) { y = +x[1]; m = +x[2]; d = +x[3]; }
+  else if ((x = /^(\d{4})(\d{2})(\d{2})$/.exec(s))) { y = +x[1]; m = +x[2]; d = +x[3]; }
+  else if ((x = /^(\d{1,2})\s*[-./월]\s*(\d{1,2})\s*일?$/.exec(s)) || (x = /^(\d{2})(\d{2})$/.exec(s))) { m = +x[1]; d = +x[2]; full = false; }
+  else return false;
+  if (!full) {
+    const r = ref || {y: new Date().getFullYear(), m: 1, d: 1};
+    y = r.y;
+    if (tol !== null && tol !== undefined && validD(y, m, d) && new Date(y, m - 1, d) < new Date(r.y, r.m - 1, r.d - tol)) y++;
+  }
+  return validD(y, m, d) ? {y, m, d} : false;
+}
 const names = s => (s || '').split(/[,，、]/).map(x => x.trim()).filter(Boolean).join(', ');
-// 시작일 - 종료일. 종료일이 없거나 시작일과 같으면 시작일만 표기
-function range(s, e) { const a = md(s), b = md(e); if (!a) return ''; return (b && e !== s) ? a + ' - ' + b : a; }
+// 시작일 - 종료일. 종료일이 없거나 시작일과 같으면 시작일만 표기. 항상 2026-11-28 형식.
+function range(a, b) { if (!a) return ''; return (b && iso(b) !== iso(a)) ? iso(a) + ' - ' + iso(b) : iso(a); }
+const costMode = () => document.querySelector('input[name="gm-cm"]:checked').value;
+function hint(id, d, raw) { const e = $(id); if (!e) return; e.textContent = d ? iso(d) : (raw && d === false ? '날짜를 인식하지 못했어요' : ''); e.className = 'gm-dh' + (raw && d === false ? ' bad' : ''); }
 
-function collect(strict) {
-  const k = scheme(), miss = [], v = {cost: {}, note: {}, noAmt: $('gm-noamt').checked};
+function collect() {
+  const k = scheme(), mode = costMode(), miss = [], v = {cost: {}, note: {}, mode};
   const val = id => ($(id).value || '').trim();
   const need = (id, label) => { const x = val(id); if (!x) miss.push(label); return x; };
-  const dt = /^(\d{4})-(\d{2})-(\d{2})$/.exec($('gm-date').value);
-  if (!dt) miss.push('작성일'); else v.dateText = dt[1] + '년 ' + (+dt[2]) + '월 ' + (+dt[3]) + '일';
-  v.docno = need('gm-docno', '문서번호'); v.to = need('gm-to', '수신'); v.company = need('gm-company', '회사명');
-  v.job = val('gm-job'); v.scope = need('gm-scope', '인증범위');
+  const now = new Date(), today = {y: now.getFullYear(), m: now.getMonth() + 1, d: now.getDate()};
+  // 발행일 (우측 상단 날짜)
+  let issue = parseD($('gm-date').value, today, null);
+  hint('gm-h-date', issue, $('gm-date').value);
+  if (!issue) { miss.push('발행일'); issue = today; } else v.dateText = issue.y + '년 ' + issue.m + '월 ' + issue.d + '일';
+  v.company = need('gm-company', '회사명'); v.to = v.company;
+  v.docno = need('gm-docno', '문서번호');
+  v.job = val('gm-job'); v.address = val('gm-addr'); v.scope = need('gm-scope', '인증범위');
   let s = 0;
-  COSTS[k].forEach(c => {
-    v.note[c[0]] = val('gm-n-' + c[0]);
-    if (v.noAmt) return;
-    const n = numOf($('gm-c-' + c[0]).value);
-    if (n === null) miss.push(c[1] + ' 금액 (없으면 0)'); else { v.cost[c[0]] = n; s += n; }
-  });
+  if (mode === 'full') {
+    COSTS[k].forEach(c => {
+      v.note[c[0]] = val('gm-n-' + c[0]);
+      const n = numOf($('gm-c-' + c[0]).value);
+      if (n === null) miss.push(c[1] + ' 금액 (없으면 0)'); else { v.cost[c[0]] = n; s += n; }
+    });
+  } else if (mode === 'total') {
+    const n = numOf($('gm-c-sub').value);
+    if (n === null) miss.push('Subtotal 금액'); else s = n;
+  }
   v.sub = s; v.tot = Math.round(s * 1.1);
-  const s1 = $('gm-s1').value, e1 = $('gm-e1').value, s2 = $('gm-s2').value, e2 = $('gm-e2').value, r1 = names($('gm-r1').value), r2 = names($('gm-r2').value);
-  if (!s1) miss.push('1단계 시작일'); if (!r1) miss.push('1단계 심사원');
-  if (s1 && e1 && e1 < s1) miss.push('1단계 종료일이 시작일보다 빠릅니다');
-  if (s2 && e2 && e2 < s2) miss.push('2단계 종료일이 시작일보다 빠릅니다');
-  if (!!s2 !== !!r2) miss.push('2단계는 시작일과 심사원을 함께 입력하거나 둘 다 비워 주세요');
-  if (!s2 && e2) miss.push('2단계 시작일');
-  v.dates = ['1단계 : ' + range(s1, e1)]; v.auditors = ['1단계 : ' + r1 + ' 심사원'];
-  if (s2 && r2) { v.dates.push('2단계 : ' + range(s2, e2)); v.auditors.push('2단계 : ' + r2 + ' 심사원'); }
+  const D = {};
+  [['s1', '1단계 시작일', issue, 60], ['s2', '2단계 시작일', issue, 60]].forEach(a => {
+    D[a[0]] = parseD($('gm-' + a[0]).value, a[2], a[3]); hint('gm-h-' + a[0], D[a[0]], $('gm-' + a[0]).value);
+    if (D[a[0]] === false) miss.push(a[1] + ' 형식');
+  });
+  [['e1', 's1', '1단계 종료일'], ['e2', 's2', '2단계 종료일']].forEach(a => {
+    const st = D[a[1]] || issue;
+    D[a[0]] = parseD($('gm-' + a[0]).value, st, 0); hint('gm-h-' + a[0], D[a[0]], $('gm-' + a[0]).value);
+    if (D[a[0]] === false) miss.push(a[2] + ' 형식');
+    else if (D[a[0]] && D[a[1]] && iso(D[a[0]]) < iso(D[a[1]])) miss.push(a[2] + '이 시작일보다 빠릅니다');
+  });
+  const r1 = names($('gm-r1').value), r2 = names($('gm-r2').value);
+  if (!D.s1) { if (D.s1 === null) miss.push('1단계 시작일'); }
+  if (!r1) miss.push('1단계 심사원');
+  if (!D.s2 !== !r2) miss.push('2단계는 시작일과 심사원을 함께 입력하거나 둘 다 비워 주세요');
+  if (D.s2 === null && D.e2) miss.push('2단계 시작일');
+  v.dates = ['1단계 : ' + range(D.s1 || null, D.e1 || null)]; v.auditors = ['1단계 : ' + r1 + ' 심사원'];
+  if (D.s2 && r2) { v.dates.push('2단계 : ' + range(D.s2, D.e2 || null)); v.auditors.push('2단계 : ' + r2 + ' 심사원'); }
   return {k, v, miss};
 }
 
@@ -243,6 +313,53 @@ function setAfter(doc, p, keep, tpl, text) {
 const cellP = (tr, i) => kids(kids(tr, 'tc')[i], 'p')[0];
 const rowLabel = tr => Array.prototype.map.call(kids(tr, 'tc')[0].getElementsByTagNameNS(W, 't'), t => t.textContent).join('').trim();
 
+// "1) 조직 및 인증정보"는 자동 번호(탭 간격이 넓음)라서, 다른 제목처럼 글자로 바꿔 간격을 맞춘다
+function fixHeading1(doc, ps) {
+  const p = ps.filter(q => /조직\s*및\s*인증정보/.test(paraText(q)))[0];
+  if (!p) return;
+  const pPr = kids(p, 'pPr')[0];
+  if (pPr) {
+    kids(pPr, 'numPr').concat(kids(pPr, 'pStyle'), kids(pPr, 'ind')).forEach(e => pPr.removeChild(e));
+    const ind = doc.createElementNS(W, 'w:ind'); ind.setAttributeNS(W, 'w:firstLineChars', '200'); ind.setAttributeNS(W, 'w:firstLine', '360');
+    const rp = kids(pPr, 'rPr')[0]; pPr.insertBefore(ind, rp || null);
+  }
+  const t = p.getElementsByTagNameNS(W, 't')[0];
+  if (t) { t.setAttributeNS(XMLNS, 'xml:space', 'preserve'); t.textContent = '   1) ' + t.textContent; }
+}
+// 연속된 빈 줄은 최대 2줄까지만 남긴다 (비용 표 뒤에 빈 줄이 4개나 있음)
+function compactBlanks(body) {
+  let run = 0;
+  Array.prototype.slice.call(body.children).forEach((e, i) => {
+    if (e.namespaceURI !== W) return;
+    if (e.localName === 'tbl') { run = 0; return; }
+    if (e.localName !== 'p') return;
+    const has = n => e.getElementsByTagNameNS(W, n).length;
+    if (has('t') || has('drawing') || has('pict') || has('sectPr')) { run = 0; return; }
+    if (i < 6) return;
+    if (++run > 2) body.removeChild(e);
+  });
+}
+// 줄 격자(18pt 간격)를 끄면 글자 크기대로 줄 간격이 잡혀 한 장에 들어간다
+function fixGrid(body) {
+  const sect = kids(body, 'sectPr')[0];
+  const g = sect && kids(sect, 'docGrid')[0];
+  if (g) g.removeAttributeNS(W, 'type');
+}
+// 맨 아래 회사명: 가운데 정렬 + 바탕체
+function fixCompanyName(body) {
+  const p = kids(body, 'p').filter(q => paraText(q).trim()).pop();
+  if (!p) return;
+  const pPr = kids(p, 'pPr')[0];
+  if (pPr) kids(pPr, 'ind').forEach(e => pPr.removeChild(e));
+  Array.prototype.forEach.call(p.getElementsByTagNameNS(W, 'r'), r => {
+    let rPr = kids(r, 'rPr')[0];
+    if (!rPr) { rPr = r.ownerDocument.createElementNS(W, 'w:rPr'); r.insertBefore(rPr, r.firstChild); }
+    let f = kids(rPr, 'rFonts')[0];
+    if (!f) { f = r.ownerDocument.createElementNS(W, 'w:rFonts'); rPr.insertBefore(f, rPr.firstChild); }
+    ['ascii', 'eastAsia', 'hAnsi'].forEach(a => f.setAttributeNS(W, 'w:' + a, '바탕체'));
+  });
+}
+
 function fillDoc(xml, k, v) {
   const doc = new DOMParser().parseFromString(xml, 'application/xml');
   if (doc.getElementsByTagName('parsererror').length) throw new Error('양식 XML을 읽지 못했습니다.');
@@ -254,26 +371,29 @@ function fillDoc(xml, k, v) {
   setAfter(doc, ps[2], 2, 1, v.to);         // 수신: [수신]
   const o = kids(tbls[0], 'tr');
   setAfter(doc, cellP(o[0], 1), 0, 0, v.company + (v.job ? ' / ' + v.job : ''));
-  // 주소 칸(o[1])은 일부러 비워 둔다 (직접 입력)
+  if (v.address) setAfter(doc, cellP(o[1], 1), 0, 0, v.address);   // 주소 (비우면 양식대로 빈 칸)
+  fixHeading1(doc, ps);
   setAfter(doc, cellP(o[2], 1), 0, 0, v.scope);
   const done = {};
-  if (!v.noAmt) {
-    kids(tbls[1], 'tr').forEach(tr => {
-      const key = costKey(k, rowLabel(tr));
+  if (v.mode === 'full' || v.mode === 'total') {
+    kids(tbls[1], 'tr').forEach((tr, i) => {
+      const key = i === 0 ? null : costKey(k, rowLabel(tr));
+      if (v.mode === 'total' && i > 0 && key !== 'sub' && key !== 'tot') { tbls[1].removeChild(tr); return; }  // Subtotal/Total만 남김
       if (!key) return;
       const amt = key === 'sub' ? v.sub : key === 'tot' ? v.tot : v.cost[key];
       setAfter(doc, cellP(tr, 1), 0, 0, won(amt));
-      if (v.note[key]) setAfter(doc, cellP(tr, 2), 0, 0, v.note[key]);
+      if (v.mode === 'full' && v.note[key]) setAfter(doc, cellP(tr, 2), 0, 0, v.note[key]);
       done[key] = 1;
     });
-    (k === 'FSSC' ? ['admin', 'audit', 'travel', 'sub', 'tot'] : ['audit', 'sub', 'tot']).forEach(n => { if (!done[n]) throw new Error("비용 표에서 '" + n + "' 행을 찾지 못했습니다."); });
+    const want = v.mode === 'total' ? ['sub', 'tot'] : k === 'FSSC' ? ['admin', 'audit', 'travel', 'sub', 'tot'] : ['audit', 'sub', 'tot'];
+    want.forEach(n => { if (!done[n]) throw new Error("비용 표에서 '" + n + "' 행을 찾지 못했습니다."); });
   } else {
-    // 금액 없이: "비용 정보" 제목 + 비용 표 + 뒤의 빈 줄 삭제, 뒤 번호를 하나씩 앞당김
+    // 비용 표 없이: "비용 정보" 제목 + 비용 표를 삭제하고, 뒤 번호를 하나씩 앞당김
     const head = ps.filter(p => /비용\s*정보/.test(paraText(p)))[0];
     if (!head) throw new Error("'비용 정보' 제목을 찾지 못했습니다.");
-    let nx = tbls[1].nextSibling; const drop = [head, tbls[1]];
+    let nx = tbls[1].nextSibling, kept = 0; const drop = [head, tbls[1]];
     while (nx) {
-      if (nx.nodeType === 1 && nx.localName === 'p' && !nx.getElementsByTagNameNS(W, 't').length) drop.push(nx);
+      if (nx.nodeType === 1 && nx.localName === 'p' && !nx.getElementsByTagNameNS(W, 't').length) { if (kept++ > 0) drop.push(nx); }
       else if (nx.nodeType === 1) break;
       nx = nx.nextSibling;
     }
@@ -294,6 +414,9 @@ function fillDoc(xml, k, v) {
     setAfter(doc, p0, 0, 0, st[0]);
     if (clone) { setAfter(doc, clone, 0, 0, st[1]); tc.insertBefore(clone, p0.nextSibling); }
   });
+  compactBlanks(body);
+  fixGrid(body);
+  fixCompanyName(body);
   let out = new XMLSerializer().serializeToString(doc);
   if (out.indexOf('<?xml') !== 0) out = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n' + out;
   return out;
@@ -309,16 +432,18 @@ function saveBlob(blob, name) {
 }
 
 async function downloadWord() {
-  const c = collect(true);
+  const c = collect();
   if (c.miss.length) { say('err', '입력이 필요합니다: ' + c.miss.join(', ')); return; }
   if (!TPL[c.k]) { say('err', NAMES[c.k] + ' 양식이 등록되어 있지 않습니다. 아래 "양식 등록"에서 파일을 선택해 주세요.'); $('gm-tpl-card').open = true; return; }
+  renderPreview();
+  if (overflow) { say('err', '내용이 한 장을 넘어 파일을 만들 수 없습니다. 인증범위·주소의 줄 수를 줄여 주세요.'); return; }
   try {
     const z = await JSZip.loadAsync(TPL[c.k].buf);
     const xml = await z.file('word/document.xml').async('string');
     z.file('word/document.xml', fillDoc(xml, c.k, c.v));
     const blob = await z.generateAsync({type: 'blob', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'});
     saveBlob(blob, fileBase(c) + '.docx');
-    say('ok', 'Word 파일을 내려받았습니다. 주소 칸을 채운 뒤 내용을 확인하고 발송하세요.');
+    say('ok', 'Word 파일을 내려받았습니다.');
   } catch (e) { say('err', '만들지 못했습니다: ' + (e && e.message ? e.message : e)); }
 }
 
@@ -336,28 +461,30 @@ function headerHtml(T) {
 
 function buildBlocks(k, v) {
   const T = TPL[k].info, blocks = [];
+  const gap = h => `<div style="height:${h}px"></div>`;
   blocks.push(`<div class="gm-r">${esc(v.dateText || '')}</div>
     <div class="gm-b">문서: ${esc(v.docno)}</div>
     <div class="gm-b">수신: ${esc(v.to)}</div>
     <div class="gm-b">${esc(T.sender)}</div>
     <div class="gm-b">${esc(T.title)}</div>`);
-  blocks.push(`<div class="gm-s gm-num" style="margin-top:22px"><span>1.</span><span>${esc(T.greet)}</span></div>
+  blocks.push(`<div class="gm-s gm-num" style="margin-top:12px"><span>1.</span><span>${esc(T.greet)}</span></div>
     <div class="gm-s gm-num"><span>2.</span><span>${esc(T.body).replace(/\n/g, '<br>')}</span></div>
     <div class="gm-b gm-c" style="margin-top:4px">${esc(T.arae)}</div>`);
   let n = 1;
   const row = (label, val) => `<tr><td class="gm-lb gm-ctr" style="width:95px">${esc(label)}</td><td>${val}</td></tr>`;
   const orgL = T.orgLabels;
-  blocks.push(`<div class="gm-h gm-h1"><span>${n++})</span><span style="margin-left:42px">${esc(T.hOrg)}</span></div>
+  blocks.push(`<div class="gm-h gm-h2"><span>${n++}) ${esc(T.hOrg)}</span></div>
     <table class="gm-t" style="width:586px;margin-left:46px"><tbody>
     ${row(orgL[0] || '회사명/잡넘버', esc(v.company + (v.job ? ' / ' + v.job : '')))}
-    ${row(orgL[1] || '주소', '&nbsp;')}
-    ${row(orgL[2] || '인증범위', esc(v.scope).replace(/\n/g, '<br>'))}</tbody></table>`);
-  if (!v.noAmt) {
+    ${row(orgL[1] || '주소', v.address ? esc(v.address).replace(/\n/g, '<br>') : '&nbsp;')}
+    ${row(orgL[2] || '인증범위', esc(v.scope).replace(/\n/g, '<br>'))}</tbody></table>${v.mode === 'none' ? gap(16) : ''}`);
+  if (v.mode !== 'none') {
     const rows = T.costRows.slice(1).map(r => {
       const key = costKey(k, r.label);
+      if (v.mode === 'total' && key !== 'sub' && key !== 'tot') return '';
       const amt = key === 'sub' ? v.sub : key === 'tot' ? v.tot : v.cost[key];
       const isItem = key !== 'sub' && key !== 'tot';
-      const note = (key === 'sub' || key === 'tot') ? r.c2 : (key && v.note[key]) || '';
+      const note = (key === 'sub' || key === 'tot') ? r.c2 : (v.mode === 'full' && key && v.note[key]) || '';
       return `<tr><td class="gm-lb gm-rt${isItem ? ' gm-bold' : ''}" style="width:299px">${esc(r.label)}</td>
         <td class="gm-rt gm-bold" style="width:218px">${key && amt != null ? esc(won(amt)) : ''}</td>
         <td class="gm-ctr gm-bold">${esc(note)}</td></tr>`;
@@ -365,46 +492,43 @@ function buildBlocks(k, v) {
     const hd = T.costRows[0] || {label: '내용', c1: '비용', c2: '비고'};
     blocks.push(`<div class="gm-h gm-h2"><span>${n++}) ${esc(T.hCost)}</span></div>
       <table class="gm-t" style="width:587px;margin-left:46px"><tbody>
-      <tr class="gm-lb"><td class="gm-ctr">${esc(hd.label)}</td><td class="gm-ctr gm-bold">${esc(hd.c1)}</td><td class="gm-ctr gm-bold">${esc(hd.c2)}</td></tr>${rows}</tbody></table>`);
+      <tr class="gm-lb"><td class="gm-ctr">${esc(hd.label)}</td><td class="gm-ctr gm-bold">${esc(hd.c1)}</td><td class="gm-ctr gm-bold">${esc(hd.c2)}</td></tr>${rows}</tbody></table>${gap(32)}`);
   }
   const aL = T.auditLabels;
-  blocks.push(`<div class="gm-h gm-h2" style="margin-top:34px"><span>${n++}) ${esc(T.hAudit)}</span></div>
+  blocks.push(`<div class="gm-h gm-h2"><span>${n++}) ${esc(T.hAudit)}</span></div>
     <table class="gm-t gm-t8" style="width:586px;margin-left:46px"><tbody>
     <tr><td class="gm-lb gm-ctr" style="width:189px">${esc(aL[0] || '심사 예정일')}</td><td>${v.dates.map(esc).join('<br>')}</td></tr>
-    <tr><td class="gm-lb gm-ctr">${esc(aL[1] || '심사원')}</td><td>${v.auditors.map(esc).join('<br>')}</td></tr></tbody></table>`);
-  blocks.push(`<div class="gm-h gm-h2" style="margin-top:18px"><span>${n++}) ${esc(T.hPay)}</span></div>
-    ${T.pay.map((t, i) => `<div class="gm-s gm-num gm-num2"><span>(${i + 1})</span><span>${esc(t)}</span></div>`).join('')}`);
-  blocks.push(`<div class="gm-h gm-h2" style="margin-top:14px"><span>${n++}) ${esc(T.hSettle)}</span></div>
-    <div class="gm-b" style="margin:6px 0 6px 62px;font-size:12px">${esc(T.account)}</div>
+    <tr><td class="gm-lb gm-ctr">${esc(aL[1] || '심사원')}</td><td>${v.auditors.map(esc).join('<br>')}</td></tr></tbody></table>${gap(16)}`);
+  blocks.push(`<div class="gm-h gm-h2"><span>${n++}) ${esc(T.hPay)}</span></div>
+    ${T.pay.map((t, i) => `<div class="gm-s gm-num gm-num2"><span>(${i + 1})</span><span>${esc(t)}</span></div>`).join('')}${gap(16)}`);
+  blocks.push(`<div class="gm-h gm-h2"><span>${n++}) ${esc(T.hSettle)}</span></div>
+    <div class="gm-b" style="margin:4px 0 4px 62px;font-size:12px">${esc(T.account)}</div>
     <div class="gm-s gm-num"><span>3.</span><span>${esc(T.inquiry)}</span></div>`);
   const st = T.stamp;
-  blocks.push(`<div class="gm-co" style="position:relative;height:${st ? Math.max(st.h + 20, 80) : 60}px;margin-top:26px">
+  blocks.push(`<div class="gm-co" style="position:relative;height:48px;margin-top:14px">
     ${st ? `<img src="${st.src}" style="position:absolute;width:${st.w}px;height:${st.h}px;left:${st.x}px;top:${st.y - 22}px">` : ''}
-    <div style="position:relative;text-align:center;padding-left:48px;font-size:29px;font-weight:700;line-height:44px">${esc(T.company)}</div></div>`);
+    <div class="gm-coname">${esc(T.company)}</div></div>`);
   return blocks;
 }
 
+let overflow = false;
 function renderPreview() {
   const stage = $('gm-stage'); if (!stage) return;
   const k = scheme();
+  overflow = false; const warn = $('gm-warn'); if (warn) warn.textContent = '';
   if (!TPL[k]) {
     stage.style.transform = 'none'; $('gm-stagewrap').style.height = 'auto';
     stage.innerHTML = `<div class="gm-empty">${esc(NAMES[k])} Word 양식이 등록되면 여기에 공문 미리보기가 표시됩니다.<br>아래 “양식 등록”에서 파일을 선택해 주세요.</div>`;
     return;
   }
-  const c = collect(false), v = c.v, T = TPL[k].info;
-  const hdr = headerHtml(T);
+  const c = collect(), v = c.v, T = TPL[k].info;
   stage.innerHTML = '';
-  const newPage = () => {
-    const pg = document.createElement('div'); pg.className = 'gm-page'; pg.innerHTML = hdr;
-    const ct = document.createElement('div'); ct.className = 'gm-pc'; pg.appendChild(ct); stage.appendChild(pg);
-    return ct;
-  };
-  let ct = newPage();
-  buildBlocks(k, v).forEach(html => {
-    const d = document.createElement('div'); d.className = 'gm-blk'; d.innerHTML = html; ct.appendChild(d);
-    if (ct.scrollHeight > CBOT - CTOP && ct.children.length > 1) { ct.removeChild(d); ct = newPage(); ct.appendChild(d); }
-  });
+  const pg = document.createElement('div'); pg.className = 'gm-page'; pg.innerHTML = headerHtml(T);
+  const ct = document.createElement('div'); ct.className = 'gm-pc'; pg.appendChild(ct); stage.appendChild(pg);
+  buildBlocks(k, v).forEach(html => { const d = document.createElement('div'); d.innerHTML = html; ct.appendChild(d); });
+  const last = ct.lastElementChild, nm = last && last.querySelector('.gm-coname');
+  overflow = !!nm && (last.offsetTop + nm.offsetTop + nm.offsetHeight) > ct.clientHeight;
+  if (warn && overflow) warn.textContent = '⚠ 내용이 길어 공문이 한 장을 넘습니다. 인증범위·주소의 줄 수를 줄여 주세요. (넘치는 동안은 파일을 만들 수 없습니다)';
   fitPreview();
 }
 
@@ -420,13 +544,14 @@ function fitPreview() {
 // ───────────────────────── PDF 만들기 ─────────────────────────
 async function downloadPdf() {
   if (pdfBusy) return;
-  const c = collect(true);
+  const c = collect();
   if (c.miss.length) { say('err', '입력이 필요합니다: ' + c.miss.join(', ')); return; }
   if (!TPL[c.k]) { say('err', NAMES[c.k] + ' 양식이 등록되어 있지 않습니다. 아래 "양식 등록"에서 파일을 선택해 주세요.'); $('gm-tpl-card').open = true; return; }
+  renderPreview();
+  if (overflow) { say('err', '내용이 한 장을 넘어 파일을 만들 수 없습니다. 인증범위·주소의 줄 수를 줄여 주세요.'); return; }
   if (!window.html2canvas || !(window.jspdf && window.jspdf.jsPDF)) { say('err', 'PDF 도구를 불러오지 못했습니다. 인터넷 연결을 확인하고 새로고침(Ctrl+Shift+R) 해 주세요.'); return; }
   pdfBusy = true; say('', 'PDF를 만드는 중입니다…');
   try {
-    renderPreview();
     const pages = Array.prototype.slice.call($('gm-stage').querySelectorAll('.gm-page'));
     const pdf = new window.jspdf.jsPDF({unit: 'pt', format: 'a4', orientation: 'portrait'});
     const pw = pdf.internal.pageSize.getWidth(), ph = pdf.internal.pageSize.getHeight();
@@ -439,7 +564,7 @@ async function downloadPdf() {
       pdf.addImage(cv.toDataURL('image/jpeg', 0.95), 'JPEG', 0, 0, pw, ph);
     }
     pdf.save(fileBase(c) + '.pdf');
-    say('ok', 'PDF 파일을 내려받았습니다. (PDF는 미리보기 그대로 만들어지므로 주소 칸은 비어 있습니다. 주소를 넣어야 하면 Word로 받으세요.)');
+    say('ok', 'PDF 파일을 내려받았습니다. (PDF는 미리보기 그대로 만들어집니다.)');
   } catch (e) { say('err', 'PDF를 만들지 못했습니다: ' + (e && e.message ? e.message : e)); }
   pdfBusy = false;
 }
@@ -467,6 +592,8 @@ const CSS = `
 #page-gongmun .gm-sum{display:grid;grid-template-columns:56px 1fr;gap:6px;font-size:12px;padding-top:4px}
 #page-gongmun .gm-sum b{text-align:right;font-variant-numeric:tabular-nums}
 #page-gongmun .gm-stage-h{font-size:12px;font-weight:700;margin:2px 0 6px}
+#page-gongmun .gm-dh{font-size:11px;color:#4caf8a;min-height:15px;margin-top:2px}#page-gongmun .gm-dh.bad{color:#ff6b6b}
+#page-gongmun .gm-warn{font-size:12px;color:#ff6b6b;margin:0 0 6px;min-height:0}
 #page-gongmun .gm-hint{font-size:11px;color:var(--muted);margin-top:5px;line-height:1.5}
 #page-gongmun .gm-btns{display:flex;gap:8px;margin-bottom:8px}
 #page-gongmun .gm-btns .tbtn{flex:1;padding:10px 12px;font-size:13px;text-align:center}
@@ -485,26 +612,26 @@ body.light #page-gongmun .gm-scroll{background:#c9d0d8}
 #page-gongmun .gm-empty{width:${PW}px;max-width:100%;background:var(--panel);color:var(--muted);padding:40px 20px;text-align:center;font-size:13px;line-height:1.8;border-radius:6px}
 /* 용지 (미리보기 · PDF 공통 — 다크모드와 상관없이 항상 흰 종이) */
 #gm-stage .gm-page{position:relative;width:${PW}px;height:${PH}px;background:#fff;color:#000;margin:0 0 14px;box-shadow:0 2px 10px rgba(0,0,0,.35);overflow:hidden;font-family:'Malgun Gothic','맑은 고딕','Noto Sans KR',sans-serif;font-size:11px;line-height:1.4}
-#gm-stage .gm-wm{position:absolute;opacity:.55;z-index:0}
+#gm-stage .gm-wm{position:absolute;z-index:0}
 #gm-stage .gm-logo{position:absolute;z-index:1}
 #gm-stage .gm-hdr-txt{position:absolute;z-index:1;right:${MR}px;top:80px;width:350px;text-align:right;font-family:'Times New Roman',Times,serif;font-size:13px;line-height:1.25}
 #gm-stage .gm-hdr-line{position:absolute;z-index:1;left:${ML - 4}px;right:${MR - 4}px;top:183px;border-top:2px solid #1f497d}
-#gm-stage .gm-pc{position:absolute;z-index:2;left:${ML}px;right:${MR}px;top:${CTOP}px;height:${CBOT - CTOP}px;overflow:hidden}
-#gm-stage .gm-r{text-align:right;font-weight:700;font-size:12px;line-height:24px}
-#gm-stage .gm-b{font-weight:700;font-size:12px;line-height:24px}
+#gm-stage .gm-pc{position:absolute;z-index:2;left:${ML}px;right:${MR}px;top:${CTOP}px;height:${CBOT - CTOP}px}
+#gm-stage .gm-r{text-align:right;font-weight:700;font-size:12px;line-height:19px}
+#gm-stage .gm-b{font-weight:700;font-size:12px;line-height:16px}
 #gm-stage .gm-c{text-align:center}
-#gm-stage .gm-s{font-size:10.7px;line-height:20px}
+#gm-stage .gm-s{font-size:10.7px;line-height:16px}
 #gm-stage .gm-num{display:flex;gap:8px}
 #gm-stage .gm-num>span:first-child{width:14px;flex:none;text-align:left}
 #gm-stage .gm-num span:last-child{flex:1}
 #gm-stage .gm-num2{padding-left:46px}
 #gm-stage .gm-num2>span:first-child{width:22px}
-#gm-stage .gm-h{font-weight:700;font-size:12px;line-height:22px;margin-top:8px}
-#gm-stage .gm-h1{padding-left:70px;margin-top:6px}
+#gm-stage .gm-h{font-weight:700;font-size:12px;line-height:16px;margin-top:2px}
+#gm-stage .gm-coname{position:relative;text-align:center;font-family:'BatangChe','바탕체','Batang','바탕','AppleMyungjo','Noto Serif KR','Noto Serif CJK KR',serif;font-size:29px;font-weight:700;line-height:44px}
 #gm-stage .gm-h2{padding-left:36px}
 #gm-stage .gm-bold{font-weight:700}
 #gm-stage table.gm-t{border-collapse:collapse;margin-top:4px;table-layout:auto;font-size:12px}
-#gm-stage table.gm-t td{border:1px solid #000;padding:2px 6px;min-height:22px;height:23px;vertical-align:middle;line-height:1.35}
+#gm-stage table.gm-t td{border:1px solid #000;padding:1px 6px;min-height:18px;height:19px;vertical-align:middle;line-height:1.3}
 #gm-stage table.gm-t8{font-size:10.7px}
 #gm-stage td.gm-lb,#gm-stage tr.gm-lb td{background:#d9d9d9}
 #gm-stage td.gm-ctr{text-align:center}
@@ -516,28 +643,59 @@ function costRowsHtml() {
   const k = scheme();
   return COSTS[k].map(c => `<div class="gm-cost"><span>${c[1]}</span><input type="text" inputmode="numeric" class="num" id="gm-c-${c[0]}" placeholder="금액"><input type="text" id="gm-n-${c[0]}" placeholder="비고 (선택)"></div>`).join('');
 }
+const onNum = e => { const n = numOf(e.target.value); e.target.value = n === null ? '' : fmtNum(n); updateSum(); renderPreview(); };
 function buildCostRows() {
-  const box = $('gm-costrows'); box.innerHTML = costRowsHtml();
+  const keep = {}; document.querySelectorAll('#gm-costrows input').forEach(i => { keep[i.id] = i.value; });
+  $('gm-costrows').innerHTML = costRowsHtml();
   COSTS[scheme()].forEach(c => {
-    $('gm-c-' + c[0]).addEventListener('input', e => { const n = numOf(e.target.value); e.target.value = n === null ? '' : fmtNum(n); updateSum(); renderPreview(); });
+    $('gm-c-' + c[0]).addEventListener('input', onNum);
     $('gm-n-' + c[0]).addEventListener('input', renderPreview);
+    ['gm-c-', 'gm-n-'].forEach(pf => { if (keep[pf + c[0]] !== undefined) $(pf + c[0]).value = keep[pf + c[0]]; });
   });
-  updateSum(); applyNoAmt();
+  updateSum(); applyMode();
 }
 function updateSum() {
-  let s = 0; COSTS[scheme()].forEach(c => { const n = numOf($('gm-c-' + c[0]).value); if (n) s += n; });
+  let s = 0;
+  if (costMode() === 'total') s = numOf($('gm-c-sub').value) || 0;
+  else COSTS[scheme()].forEach(c => { const n = numOf($('gm-c-' + c[0]).value); if (n) s += n; });
   $('gm-sub').textContent = won(s); $('gm-tot').textContent = won(Math.round(s * 1.1));
 }
-function applyNoAmt() {
-  const off = $('gm-noamt').checked;
-  document.querySelectorAll('#gm-costrows input').forEach(i => { i.disabled = off; });
-  ['gm-costrows', 'gm-sums'].forEach(id => $(id).classList.toggle('gm-off', off));
+function applyMode() {
+  const m = costMode();
+  $('gm-costrows').style.display = m === 'full' ? '' : 'none';
+  $('gm-subin').style.display = m === 'total' ? '' : 'none';
+  $('gm-sums').style.display = m === 'none' ? 'none' : '';
+  $('gm-costhint').style.display = m === 'none' ? 'none' : '';
+  updateSum();
+}
+
+// 회사명 → 잡넘버·주소 자동 입력 (대시보드에 불러온 업체 목록 기준)
+let lastAddr = '';
+function refreshCompanyList() {
+  const dl = $('gm-comp-list'); if (!dl) return;
+  const seen = {}, opts = [];
+  (merged || []).forEach(r => { if (r.nameKo && !seen[r.nameKo]) { seen[r.nameKo] = 1; opts.push(`<option value="${esc(r.nameKo)}" label="${esc(r.jobNo || '')}"></option>`); } });
+  dl.innerHTML = opts.join('');
+  const h = $('gm-comp-hint');
+  if (h && !h.dataset.msg) h.textContent = opts.length ? '회사명을 입력하면 목록에서 고를 수 있고, 고르면 잡넘버가 자동으로 채워집니다.' : '대시보드에 업체 목록(엑셀)을 불러오면 회사명 검색·잡넘버 자동 입력이 됩니다.';
+}
+function companyPick() {
+  const q = $('gm-company').value.trim(), h = $('gm-comp-hint');
+  const list = q ? (merged || []).filter(r => r.nameKo === q || r.nameEn === q) : [];
+  if (!list.length) { h.dataset.msg = ''; refreshCompanyList(); return; }
+  const jobs = Array.from(new Set(list.map(r => r.jobNo).filter(Boolean)));
+  if (jobs.length) $('gm-job').value = jobs[0];
+  const a = list.find(r => r.address), ad = $('gm-addr');
+  if (a && (!ad.value.trim() || ad.value === lastAddr)) { ad.value = a.address; lastAddr = a.address; }
+  h.dataset.msg = '1';
+  h.textContent = jobs.length > 1 ? `같은 이름이 ${jobs.length}건 있습니다: ${jobs.join(', ')} (첫 번째가 입력됨 — 잡넘버 칸에서 바꾸세요)` : '잡넘버' + (a ? '·주소' : '') + '가 자동으로 입력되었습니다. 확인해 주세요.';
+  renderPreview();
 }
 
 function buildUI() {
   const st = document.createElement('style'); st.textContent = CSS; document.head.appendChild(st);
-  const today = new Date(), pad = n => String(n).padStart(2, '0');
-  const todayStr = today.getFullYear() + '-' + pad(today.getMonth() + 1) + '-' + pad(today.getDate());
+  const t = new Date(), todayStr = t.getFullYear() + '-' + pad2(t.getMonth() + 1) + '-' + pad2(t.getDate());
+  const dateF = (id, label, ph) => `<div><label class="gm-l" for="gm-${id}">${label}</label><input type="text" id="gm-${id}" placeholder="${ph || '12/7 또는 2026-12-07'}" autocomplete="off"><div class="gm-dh" id="gm-h-${id}"></div></div>`;
   root.innerHTML = `
   <div class="gm-wrap">
     <div class="gm-left">
@@ -549,37 +707,41 @@ function buildUI() {
               <label><input type="radio" name="gm-scheme" value="FSSC" checked><span>FSSC 22000 Ver 6</span></label>
               <label><input type="radio" name="gm-scheme" value="ISO"><span>ISO 22000:2018</span></label>
             </div></div>
-          <div><label class="gm-l" for="gm-date">작성일</label><input type="date" id="gm-date" value="${todayStr}"></div>
+          <div><label class="gm-l" for="gm-date">발행일 (우측 상단 날짜)</label><input type="text" id="gm-date" value="${todayStr}" autocomplete="off"><div class="gm-dh" id="gm-h-date"></div></div>
           <div><label class="gm-l" for="gm-docno">문서번호</label><input type="text" id="gm-docno" placeholder="GIC-260000-100"></div>
-          <div class="gm-f"><label class="gm-l" for="gm-to">수신</label><input type="text" id="gm-to"></div>
-          <div><label class="gm-l" for="gm-company">회사명</label><input type="text" id="gm-company"></div>
-          <div><label class="gm-l" for="gm-job">잡넘버</label><input type="text" id="gm-job"></div>
+          <div class="gm-f"><label class="gm-l" for="gm-company">회사명 (수신에도 같이 들어갑니다)</label><input type="text" id="gm-company" list="gm-comp-list" autocomplete="off"><datalist id="gm-comp-list"></datalist>
+            <div class="gm-hint" id="gm-comp-hint"></div></div>
+          <div class="gm-f"><label class="gm-l" for="gm-job">잡넘버</label><input type="text" id="gm-job"></div>
+          <div class="gm-f"><label class="gm-l" for="gm-addr">주소</label><textarea id="gm-addr" style="min-height:40px"></textarea></div>
           <div class="gm-f"><label class="gm-l" for="gm-scope">인증범위</label><textarea id="gm-scope"></textarea>
-            <div class="gm-hint">줄바꿈은 그대로 반영됩니다. 주소 칸은 비워서 나오므로 Word에서 직접 입력하세요.</div></div>
+            <div class="gm-hint">줄바꿈은 그대로 반영됩니다. 공문은 항상 한 장으로 만들어지므로, 너무 길면 미리보기 위에 경고가 뜹니다.</div></div>
         </div>
       </div>
       <div class="gm-card">
         <h3>비용 (VAT 별도 금액 입력)</h3>
-        <label class="gm-chk"><input type="checkbox" id="gm-noamt"> 금액 없이 발송 (비용 정보 표를 삭제하고 만듭니다)</label>
+        <div class="gm-seg" style="flex-direction:column;align-items:stretch;margin-bottom:10px">
+          <label><input type="radio" name="gm-cm" value="full" checked><span>행정비 / 심사비 / 교통비 모두 표시</span></label>
+          <label><input type="radio" name="gm-cm" value="total"><span>Subtotal / Total만 표시</span></label>
+          <label><input type="radio" name="gm-cm" value="none"><span>비용 표를 넣지 않음 (번호가 하나씩 당겨집니다)</span></label>
+        </div>
         <div id="gm-costrows"></div>
+        <div id="gm-subin" class="gm-cost" style="display:none"><span>Subtotal</span><input type="text" inputmode="numeric" class="num" id="gm-c-sub" placeholder="금액"><span></span></div>
         <div id="gm-sums"><div class="gm-sum"><span>Subtotal</span><b id="gm-sub">\\ 0</b></div><div class="gm-sum"><span>Total</span><b id="gm-tot">\\ 0</b></div></div>
-        <div class="gm-hint">Total = Subtotal × 1.1 (VAT 포함, 원 단위 반올림). 해당 없는 항목은 0을 입력하세요.</div>
+        <div class="gm-hint" id="gm-costhint">Total = Subtotal × 1.1 (VAT 포함, 원 단위 반올림). 해당 없는 항목은 0을 입력하세요.</div>
       </div>
       <div class="gm-card">
         <h3>심사 정보</h3>
         <div class="gm-stage-h">1단계</div>
         <div class="gm-g">
-          <div><label class="gm-l" for="gm-s1">시작일</label><input type="date" id="gm-s1"></div>
-          <div><label class="gm-l" for="gm-e1">종료일 (하루면 비움)</label><input type="date" id="gm-e1"></div>
+          ${dateF('s1', '시작일')}${dateF('e1', '종료일 (하루면 비움)')}
           <div class="gm-f"><label class="gm-l" for="gm-r1">심사원 (여러 명은 쉼표로 구분)</label><input type="text" id="gm-r1" placeholder="홍길동"></div>
         </div>
         <div class="gm-stage-h" style="margin-top:12px">2단계 (없으면 비움)</div>
         <div class="gm-g">
-          <div><label class="gm-l" for="gm-s2">시작일</label><input type="date" id="gm-s2"></div>
-          <div><label class="gm-l" for="gm-e2">종료일</label><input type="date" id="gm-e2"></div>
+          ${dateF('s2', '시작일')}${dateF('e2', '종료일')}
           <div class="gm-f"><label class="gm-l" for="gm-r2">심사원</label><input type="text" id="gm-r2" placeholder="홍길동, 김철수"></div>
         </div>
-        <div class="gm-hint">기간은 “시작일 - 종료일”로, 시작일과 종료일이 같거나 종료일이 비어 있으면 시작일만 표기됩니다.</div>
+        <div class="gm-hint">날짜는 12/7 처럼 월/일만 입력해도 됩니다. 공문에는 항상 2026-12-07 형식으로 나오고, 시작일과 종료일이 같거나 종료일이 비어 있으면 시작일만 표기됩니다.</div>
       </div>
       <div class="gm-btns">
         <button class="tbtn pri" id="gm-pdf" type="button">📄 PDF로 받기</button>
@@ -595,15 +757,20 @@ function buildUI() {
     </div>
     <div class="gm-right">
       <div class="gm-prevh">미리보기 · 발행될 공문 모양 (입력하면 바로 바뀝니다)</div>
+      <div class="gm-warn" id="gm-warn"></div>
       <div class="gm-scroll"><div id="gm-stagewrap"><div id="gm-stage"></div></div></div>
     </div>
   </div>`;
 
   buildCostRows();
-  root.addEventListener('input', e => { if (e.target.id && /^gm-(date|docno|to|company|job|scope|s1|e1|r1|s2|e2|r2)$/.test(e.target.id)) renderPreview(); });
-  root.addEventListener('change', e => { if (e.target.type === 'date') renderPreview(); });
+  const ids = /^gm-(date|docno|company|job|addr|scope|s1|e1|r1|s2|e2|r2)$/;
+  root.addEventListener('input', e => {
+    if (e.target.id === 'gm-c-sub') { onNum(e); return; }
+    if (e.target.id === 'gm-company') companyPick();
+    if (e.target.id && ids.test(e.target.id)) renderPreview();
+  });
   document.querySelectorAll('input[name="gm-scheme"]').forEach(r => r.addEventListener('change', () => { buildCostRows(); renderPreview(); }));
-  $('gm-noamt').addEventListener('change', () => { applyNoAmt(); renderPreview(); });
+  document.querySelectorAll('input[name="gm-cm"]').forEach(r => r.addEventListener('change', () => { applyMode(); renderPreview(); }));
   $('gm-pdf').addEventListener('click', downloadPdf);
   $('gm-word').addEventListener('click', downloadWord);
   $('gm-tpl-card').addEventListener('toggle', e => { e.target.dataset.touched = '1'; });
@@ -623,5 +790,6 @@ export function initGongmunPage() {
     buildUI();
     loadTemplates();
   }
+  refreshCompanyList();
   renderPreview(); // 탭이 숨겨져 있다가 보일 때 크기를 다시 맞춤
 }
