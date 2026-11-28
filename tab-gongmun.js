@@ -5,7 +5,8 @@
 //   로그인한 사람만 읽기/쓰기)에 저장되어 팀 전체가 같이 쓴다. 코드에는 계좌번호·로고 같은 양식 내용이 들어 있지 않다.
 // - 입력한 업체 정보는 브라우저 안에서만 처리되고 어디에도 저장·전송되지 않는다.
 
-import {merged} from './core.js';
+import {merged, addLog} from './core.js';
+import {parseNotice, fillNotice, noticePageHtml, duotone, cutout} from './gongmun-docx.js';
 
 const W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
 const WP = 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing';
@@ -13,11 +14,14 @@ const A = 'http://schemas.openxmlformats.org/drawingml/2006/main';
 const R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
 const XMLNS = 'http://www.w3.org/XML/1998/namespace';
 
-const NAMES = {FSSC: 'FSSC 22000 Ver 6', ISO: 'ISO 22000:2018'};
+const NAMES = {FSSC: 'FSSC 22000 Ver 6', ISO: 'ISO 22000:2018', SUSP: '정지 통보서', WITH: '철회 통보서'};
+const DOCNAME = {FSSC: '심사공문', ISO: '심사공문', SUSP: '정지공문', WITH: '철회공문'};
+const ALL = ['FSSC', 'ISO', 'SUSP', 'WITH'];
+const isN = k => k === 'SUSP' || k === 'WITH';
 const COSTS = {FSSC: [['admin', '행정비'], ['audit', '심사비'], ['travel', '교통비']], ISO: [['audit', '심사비']]};
-const KEY = {FSSC: 'gongmunTpl_FSSC', ISO: 'gongmunTpl_ISO'};
+const KEY = {FSSC: 'gongmunTpl_FSSC', ISO: 'gongmunTpl_ISO', SUSP: 'gongmunTpl_SUSP', WITH: 'gongmunTpl_WITH'};
 
-const TPL = {FSSC: null, ISO: null}; // 등록된 양식 (파싱 결과)
+const TPL = {FSSC: null, ISO: null, SUSP: null, WITH: null}; // 등록된 양식 (파싱 결과)
 let root = null, inited = false, tplLoading = null, pdfBusy = false;
 
 // ───────────────────────── 작은 도우미 ─────────────────────────
@@ -148,57 +152,16 @@ async function parseTpl(buf, k) {
   return {k, buf, info};
 }
 
-// Word 워터마크는 '이중색조(accent1 어둡게 → 흰색)'로 칠해진다. 미리보기/PDF에서도 같은 색이 나오게 픽셀을 다시 칠한다.
-function duotone(src, hex) {
-  return new Promise((res, rej) => {
-    const im = new Image();
-    im.onload = () => {
-      const c = document.createElement('canvas'); c.width = im.naturalWidth; c.height = im.naturalHeight;
-      const x = c.getContext('2d'); x.drawImage(im, 0, 0);
-      const d = x.getImageData(0, 0, c.width, c.height), a = d.data;
-      const lin = v => { v /= 255; return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); };
-      const unl = v => Math.round(255 * (v <= 0.0031308 ? v * 12.92 : 1.055 * Math.pow(v, 1 / 2.4) - 0.055));
-      let rgb = [0, 2, 4].map(i => parseInt(hex.substr(i, 2), 16)).map(v => unl(lin(v) * 0.45));
-      const mx = Math.max.apply(null, rgb), mn = Math.min.apply(null, rgb), mean = (mx + mn) / 2;
-      rgb = rgb.map(v => Math.max(0, Math.min(255, Math.round(mean + (v - mean) * 1.35))));
-      for (let i = 0; i < a.length; i += 4) {
-        const l = (0.299 * a[i] + 0.587 * a[i + 1] + 0.114 * a[i + 2]) / 255;
-        a[i] = rgb[0] * (1 - l) + 255 * l; a[i + 1] = rgb[1] * (1 - l) + 255 * l; a[i + 2] = rgb[2] * (1 - l) + 255 * l;
-      }
-      x.putImageData(d, 0, 0); res(c.toDataURL('image/png'));
-    };
-    im.onerror = rej; im.src = src;
-  });
-}
-
-// 도장 이미지의 흰 배경을 투명하게 만든다 (누끼)
-function cutout(src) {
-  return new Promise((res, rej) => {
-    const im = new Image();
-    im.onload = () => {
-      const c = document.createElement('canvas'); c.width = im.naturalWidth; c.height = im.naturalHeight;
-      const x = c.getContext('2d'); x.drawImage(im, 0, 0);
-      const d = x.getImageData(0, 0, c.width, c.height), a = d.data;
-      for (let i = 0; i < a.length; i += 4) {
-        const dist = 255 - Math.min(a[i], a[i + 1], a[i + 2]);
-        const al = dist <= 14 ? 0 : dist >= 70 ? 255 : Math.round((dist - 14) / 56 * 255);
-        if (al > 0 && al < 255) for (let j = 0; j < 3; j++) a[i + j] = Math.max(0, Math.min(255, Math.round(255 - (255 - a[i + j]) * 255 / al)));
-        a[i + 3] = al;
-      }
-      x.putImageData(d, 0, 0); res(c.toDataURL('image/png'));
-    };
-    im.onerror = rej; im.src = src;
-  });
-}
+const parseAny = (buf, k) => isN(k) ? parseNotice(JSZip, buf, k) : parseTpl(buf, k);
 
 async function loadTemplates() {
   if (tplLoading) return tplLoading;
   tplLoading = (async () => {
     if (!window.FS) return;
-    for (const k of ['FSSC', 'ISO']) {
+    for (const k of ALL) {
       try {
         const b64 = await window.FS.load(KEY[k]);
-        if (b64 && typeof b64 === 'string') TPL[k] = await parseTpl(b64ToBuf(b64), k);
+        if (b64 && typeof b64 === 'string') TPL[k] = await parseAny(b64ToBuf(b64), k);
       } catch (e) { console.error('공문 양식 불러오기 실패:', k, e); }
     }
   })();
@@ -211,7 +174,7 @@ async function loadTemplates() {
 async function registerTpl(k, file) {
   try {
     const buf = await file.arrayBuffer();
-    const t = await parseTpl(buf, k);
+    const t = await parseAny(buf, k);
     const b64 = bufToB64(buf);
     if (b64.length > 800000) throw new Error('양식 파일이 너무 큽니다 (Firestore 문서 1MB 제한). 이미지를 줄여 주세요.');
     if (!window.FS) throw new Error('Firebase에 연결되어 있지 않습니다.');
@@ -228,13 +191,14 @@ async function registerTpl(k, file) {
 }
 
 function refreshTplUI() {
-  ['FSSC', 'ISO'].forEach(k => {
+  ALL.forEach(k => {
     const s = $('gm-st-' + k); if (!s) return;
     s.textContent = TPL[k] ? '등록됨' : '미등록'; s.className = 'gm-st' + (TPL[k] ? ' on' : '');
   });
-  const n = (TPL.FSSC ? 1 : 0) + (TPL.ISO ? 1 : 0);
-  const sum = $('gm-tpl-sum'); if (sum) sum.textContent = '· ' + n + '/2 등록됨';
-  const det = $('gm-tpl-card'); if (det && n < 2 && !det.dataset.touched) det.open = true;
+  const n = ALL.filter(k => TPL[k]).length;
+  const sum = $('gm-tpl-sum'); if (sum) sum.textContent = '· ' + n + '/' + ALL.length + ' 등록됨';
+  const det = $('gm-tpl-card'); if (det && n < ALL.length && !det.dataset.touched) det.open = true;
+  fillNoticeSelects();
 }
 
 // ───────────────────────── 입력값 모으기 ─────────────────────────
@@ -273,7 +237,7 @@ function collect() {
   hint('gm-h-date', issue, $('gm-date').value);
   if (!issue) { miss.push('발행일'); issue = today; } else v.dateText = issue.y + '년 ' + issue.m + '월 ' + issue.d + '일';
   v.company = need('gm-company', '회사명'); v.to = v.company;
-  v.docno = need('gm-docno', '문서번호');
+  v.docno = need('gm-docno', '문서번호'); v.atype = val('gm-atype');
   v.job = val('gm-job'); v.address = val('gm-addr'); v.scope = need('gm-scope', '인증범위');
   let s = 0;
   if (mode === 'full') {
@@ -307,9 +271,51 @@ function collect() {
   const m1 = md('gm-m1'), m2 = md('gm-m2');
   if (m1 === null) miss.push('1단계 심사 공수(M/D)'); else if (m1 === false) miss.push('1단계 심사 공수(M/D) 형식');
   if (D.s2 && r2) { if (m2 === null) miss.push('2단계 심사 공수(M/D)'); else if (m2 === false) miss.push('2단계 심사 공수(M/D) 형식'); }
-  v.dates = ['1단계 : ' + range(D.s1 || null, D.e1 || null) + (m1 ? ' (' + m1 + ')' : '')]; v.auditors = ['1단계 : ' + r1 + ' 심사원'];
+  const two = !!(D.s2 && r2), lab1 = two ? '1단계 : ' : '';   // 2단계를 입력하면 자동으로 1단계/2단계 표기
+  v.dates = [lab1 + range(D.s1 || null, D.e1 || null) + (m1 ? ' (' + m1 + ')' : '')]; v.auditors = [lab1 + r1 + ' 심사원'];
   if (D.s2 && r2) { v.dates.push('2단계 : ' + range(D.s2, D.e2 || null) + (m2 ? ' (' + m2 + ')' : '')); v.auditors.push('2단계 : ' + r2 + ' 심사원'); }
   return {k, v, miss};
+}
+
+// ───────────────────────── 정지/철회 통보서 입력값 ─────────────────────────
+function collectN() {
+  const k = scheme(), miss = [], v = {kind: k === 'SUSP' ? '정지' : '철회'};
+  const val = id => ($(id).value || '').trim();
+  const need = (id, label) => { const x = val(id); if (!x) miss.push(label); return x; };
+  const now = new Date(), today = {y: now.getFullYear(), m: now.getMonth() + 1, d: now.getDate()};
+  const dt = (id, label, tol) => {
+    const d = parseD($(id).value, today, tol); hint(id.replace('gn-', 'gn-h-'), d, $(id).value);
+    if (d === null) { miss.push(label); return ''; }
+    if (d === false) { miss.push(label + ' 형식'); return ''; }
+    return iso(d);
+  };
+  v.company = need('gn-company', '조직명'); v.address = need('gn-addr', '주소'); v.phone = need('gn-phone', '연락처');
+  v.standard = need('gn-std', '해당 표준'); v.certNo = need('gn-certno', '인증 번호');
+  v.certDate = dt('gn-certdate', '인증서 발행일', null);
+  v.actDate = dt('gn-actdate', v.kind + '일', null);
+  v.docDate = dt('gn-docdate', '공문 날짜', null);
+  v.reason = val('gn-reason'); v.reasonEtc = val('gn-reasonetc'); v.action = val('gn-action'); v.actionEtc = val('gn-actionetc');
+  if (!v.reason && !v.reasonEtc) miss.push('사유 (선택 또는 기타)');
+  if (!v.action && !v.actionEtc) miss.push('활동 (선택 또는 기타)');
+  v.writer = need('gn-writer', '작성자');
+  const seq = val('gn-seq').replace(/\D/g, '');
+  if (!seq) miss.push('관리번호 일련번호');
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(v.docDate);
+  v.mgmtNo = 'GIC-F-' + (k === 'SUSP' ? 'S' : 'W') + '-' + (m ? m[1].slice(2) + m[2] + m[3] : 'yymmdd') + '-' + (seq ? seq.padStart(3, '0') : '');
+  $('gn-h-mgmt').textContent = v.mgmtNo;
+  return {k, v, miss};
+}
+function fillNoticeSelects() {
+  ['gn-reason', 'gn-action'].forEach(id => {
+    const el = $(id); if (!el) return;
+    const T = TPL[scheme()] || TPL.SUSP || TPL.WITH;
+    const list = T ? (id === 'gn-reason' ? T.info.reasons : T.info.actions) : [];
+    const cur = el.value;
+    el.innerHTML = '<option value="">선택 안 함</option>' + list.map(x => `<option value="${esc(x)}">${esc(x)}</option>`).join('');
+    el.value = list.indexOf(cur) >= 0 ? cur : '';
+  });
+  const w = $('gn-writer'), T2 = TPL[scheme()] || TPL.SUSP || TPL.WITH;
+  if (w && !w.value && T2 && T2.info.writer) w.value = T2.info.writer;
 }
 
 // ───────────────────────── Word 만들기 ─────────────────────────
@@ -452,9 +458,24 @@ function fillDoc(xml, k, v) {
   return out;
 }
 
+// 다운로드 기록 → 대시보드 '기록' 탭 (예: 정심식품 · FSSC 심사공문 → PDF 다운로드)
+function logDownload(c, fmt) {
+  try {
+    const std = isN(c.k) ? c.v.standard : (c.k === 'FSSC' ? 'FSSC' : 'ISO');
+    addLog({nameKo: c.v.company, jobNo: c.v.job || '', fieldLabel: std + ' ' + DOCNAME[c.k], valueLabel: fmt + ' 다운로드'});
+  } catch (e) { console.warn('다운로드 기록 실패:', e); }
+}
+// 파일 이름 (예: GIC 심사일정안내_261118-103_우린바이오텍 FSSC SA / GIC-F-S-261126-004_아르뫼영농조합법인_Rev.3_Kr)
 function fileBase(c) {
-  const safe = (c.v.company || '공문').replace(/[\\\/:*?"<>|]/g, '_');
-  return safe + '_' + (c.k === 'FSSC' ? 'FSSC22000' : 'ISO22000') + '_심사일정안내';
+  const clean = x => String(x || '').replace(/[\\\/:*?"<>|]/g, '_').replace(/\s+/g, ' ').trim();
+  const co = clean(c.v.company) || '공문';
+  if (isN(c.k)) {
+    const ft = TPL[c.k] && TPL[c.k].info.parts && TPL[c.k].info.parts.ftr ? (TPL[c.k].info.parts.ftr.xml.match(/<w:t[ >][^<]*<\/w:t>|<w:t>[^<]*<\/w:t>/g) || []).join('').replace(/<[^>]+>/g, '') : '';
+    const rev = (/Rev\.\d+/.exec(ft) || ['Rev.3'])[0];
+    return clean(c.v.mgmtNo) + '_' + co + '_' + rev + '_Kr';
+  }
+  const no = clean(String(c.v.docno || '').replace(/^GIC-/i, ''));
+  return 'GIC 심사일정안내_' + no + '_' + co + ' ' + (c.k === 'FSSC' ? 'FSSC' : 'ISO 22000') + (c.v.atype ? ' ' + clean(c.v.atype) : '');
 }
 function saveBlob(blob, name) {
   const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name;
@@ -462,7 +483,7 @@ function saveBlob(blob, name) {
 }
 
 async function downloadWord() {
-  const c = collect();
+  const c = isN(scheme()) ? collectN() : collect();
   if (c.miss.length) { say('err', '입력이 필요합니다: ' + c.miss.join(', ')); return; }
   if (!TPL[c.k]) { say('err', NAMES[c.k] + ' 양식이 등록되어 있지 않습니다. 아래 "양식 등록"에서 파일을 선택해 주세요.'); $('gm-tpl-card').open = true; return; }
   renderPreview();
@@ -470,12 +491,13 @@ async function downloadWord() {
   try {
     const z = await JSZip.loadAsync(TPL[c.k].buf);
     const xml = await z.file('word/document.xml').async('string');
-    z.file('word/document.xml', fillDoc(xml, c.k, c.v));
-    const sp = TPL[c.k].info.stamp;
+    z.file('word/document.xml', isN(c.k) ? fillNotice(xml, c.k, c.v) : fillDoc(xml, c.k, c.v));
+    const sp = isN(c.k) ? null : TPL[c.k].info.stamp;
     if (sp && sp.png && /\.png$/i.test(sp.target) && z.file('word/' + sp.target.replace(/^\.?\//, ''))) z.file('word/' + sp.target.replace(/^\.?\//, ''), sp.png.split(',')[1], {base64: true});
     const blob = await z.generateAsync({type: 'blob', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'});
     saveBlob(blob, fileBase(c) + '.docx');
-    say('ok', 'Word 파일을 내려받았습니다.');
+    logDownload(c, 'Word');
+    say('ok', 'Word 파일을 내려받았습니다. (기록 탭에 남겼습니다)');
   } catch (e) { say('err', '만들지 못했습니다: ' + (e && e.message ? e.message : e)); }
 }
 
@@ -548,6 +570,7 @@ let overflow = false;
 function renderPreview() {
   const stage = $('gm-stage'); if (!stage) return;
   const k = scheme();
+  if (isN(k)) return renderNotice(k);
   overflow = false; const warn = $('gm-warn'); if (warn) warn.textContent = '';
   if (!TPL[k]) {
     stage.style.transform = 'none'; $('gm-stagewrap').style.height = 'auto';
@@ -565,11 +588,38 @@ function renderPreview() {
   fitPreview();
 }
 
+// 정지/철회 통보서: 채워진 Word 내용을 그대로 화면에 그린다
+function renderNotice(k) {
+  const stage = $('gm-stage'), warn = $('gm-warn');
+  overflow = false; warn.textContent = '';
+  if (!TPL[k]) {
+    stage.style.transform = 'none'; $('gm-stagewrap').style.height = 'auto';
+    stage.innerHTML = `<div class="gm-empty">${esc(NAMES[k])} Word 양식이 등록되면 여기에 공문 미리보기가 표시됩니다.<br>위의 “양식 등록”에서 파일을 선택해 주세요.</div>`;
+    return;
+  }
+  const T = TPL[k], pgi = T.info.page, c = collectN();
+  let html;
+  try { html = noticePageHtml(T, fillNotice(T.info.docXml, k, c.v)); }
+  catch (e) { stage.innerHTML = `<div class="gm-empty">미리보기를 만들지 못했습니다: ${esc(e.message || e)}</div>`; return; }
+  stage.innerHTML = '';
+  const pg = document.createElement('div'); pg.className = 'gm-page gn'; pg.style.width = pgi.w + 'px'; pg.style.height = pgi.h + 'px';
+  pg.innerHTML = `<div class="gn-hdr" style="left:${pgi.l}px;top:${pgi.hd}px;width:${pgi.w - pgi.l - pgi.r}px">${html.hdr}</div>
+    <div class="gn-body" style="left:${pgi.l}px;top:${pgi.t}px;width:${pgi.w - pgi.l - pgi.r}px">${html.body}</div>
+    <div class="gn-ftr" style="left:${pgi.l}px;bottom:${pgi.ft}px;width:${pgi.w - pgi.l - pgi.r}px">${html.ftr}</div>`;
+  stage.appendChild(pg);
+  const hd = pg.querySelector('.gn-hdr'), bd = pg.querySelector('.gn-body');
+  const top = Math.max(pgi.t, pgi.hd + hd.offsetHeight);
+  bd.style.top = top + 'px'; bd.style.height = (pgi.h - pgi.b - top) + 'px';
+  overflow = bd.scrollHeight > bd.clientHeight + 1;
+  if (overflow) warn.textContent = '⚠ 내용이 길어 공문이 한 장을 넘습니다. 주소·사유(기타)의 길이를 줄여 주세요. (넘치는 동안은 파일을 만들 수 없습니다)';
+  fitPreview();
+}
+
 function fitPreview() {
   const wrap = $('gm-stagewrap'), stage = $('gm-stage');
   if (!wrap || !stage || !stage.firstChild || !stage.querySelector('.gm-page')) return;
-  const avail = wrap.parentNode.clientWidth - 2;
-  const s = avail > 0 ? Math.min(1, avail / PW) : 1;
+  const avail = wrap.parentNode.clientWidth - 2, pw = stage.querySelector('.gm-page').offsetWidth || PW;
+  const s = avail > 0 ? Math.min(1, avail / pw) : 1;
   stage.style.transformOrigin = 'top left'; stage.style.transform = 'scale(' + s + ')';
   wrap.style.height = Math.ceil(stage.offsetHeight * s) + 'px';
 }
@@ -577,7 +627,7 @@ function fitPreview() {
 // ───────────────────────── PDF 만들기 ─────────────────────────
 async function downloadPdf() {
   if (pdfBusy) return;
-  const c = collect();
+  const c = isN(scheme()) ? collectN() : collect();
   if (c.miss.length) { say('err', '입력이 필요합니다: ' + c.miss.join(', ')); return; }
   if (!TPL[c.k]) { say('err', NAMES[c.k] + ' 양식이 등록되어 있지 않습니다. 아래 "양식 등록"에서 파일을 선택해 주세요.'); $('gm-tpl-card').open = true; return; }
   renderPreview();
@@ -586,18 +636,20 @@ async function downloadPdf() {
   pdfBusy = true; say('', 'PDF를 만드는 중입니다…');
   try {
     const pages = Array.prototype.slice.call($('gm-stage').querySelectorAll('.gm-page'));
-    const pdf = new window.jspdf.jsPDF({unit: 'pt', format: 'a4', orientation: 'portrait'});
+    const dw = pages[0].offsetWidth, dh = pages[0].offsetHeight;
+    const pdf = new window.jspdf.jsPDF({unit: 'pt', format: [dw * 0.75, dh * 0.75], orientation: 'portrait'});
     const pw = pdf.internal.pageSize.getWidth(), ph = pdf.internal.pageSize.getHeight();
     for (let i = 0; i < pages.length; i++) {
       const cv = await window.html2canvas(pages[i], {
-        scale: 2, backgroundColor: '#ffffff', useCORS: true, logging: false, width: PW, height: PH, windowWidth: PW + 40,
-        onclone: d => { const st = d.getElementById('gm-stage'); if (st) { st.style.transform = 'none'; st.style.width = PW + 'px'; } const wp = d.getElementById('gm-stagewrap'); if (wp) wp.style.height = 'auto'; },
+        scale: 2, backgroundColor: '#ffffff', useCORS: true, logging: false, width: dw, height: dh, windowWidth: dw + 40,
+        onclone: d => { const st = d.getElementById('gm-stage'); if (st) { st.style.transform = 'none'; st.style.width = dw + 'px'; } const wp = d.getElementById('gm-stagewrap'); if (wp) wp.style.height = 'auto'; },
       });
       if (i > 0) pdf.addPage();
       pdf.addImage(cv.toDataURL('image/jpeg', 0.95), 'JPEG', 0, 0, pw, ph);
     }
     pdf.save(fileBase(c) + '.pdf');
-    say('ok', 'PDF 파일을 내려받았습니다. (PDF는 미리보기 그대로 만들어집니다.)');
+    logDownload(c, 'PDF');
+    say('ok', 'PDF 파일을 내려받았습니다. (기록 탭에 남겼습니다)');
   } catch (e) { say('err', 'PDF를 만들지 못했습니다: ' + (e && e.message ? e.message : e)); }
   pdfBusy = false;
 }
@@ -625,6 +677,15 @@ const CSS = `
 #page-gongmun .gm-sum{display:grid;grid-template-columns:56px 1fr;gap:6px;font-size:12px;padding-top:4px}
 #page-gongmun .gm-sum b{text-align:right;font-variant-numeric:tabular-nums}
 #page-gongmun .gm-stage-h{font-size:12px;font-weight:700;margin:2px 0 6px}
+#page-gongmun select{width:100%;padding:6px 8px;border-radius:5px;border:1px solid var(--border);background:var(--panel2);color:var(--text);font-size:12px;font-family:inherit}
+#gm-stage .gm-page.gn{font-family:'Times New Roman','Malgun Gothic','맑은 고딕','Noto Sans KR','Noto Sans CJK KR',sans-serif;font-size:16px;line-height:1.33}
+#gm-stage .gn-hdr{position:absolute;z-index:0}
+#gm-stage .gn-body{position:absolute;z-index:1}
+#gm-stage .gn-ftr{position:absolute;z-index:1}
+#gm-stage .gn-p{white-space:pre-wrap;word-break:keep-all;overflow-wrap:anywhere}
+#gm-stage .gn-t{border-collapse:collapse;table-layout:fixed}
+#gm-stage .gn-cb{display:inline-block;box-sizing:border-box;border:1px solid #000;vertical-align:-1px;margin-right:2px}
+#gm-stage .gn-cb.on{background:linear-gradient(to top right,transparent calc(50% - .7px),#000 50%,transparent calc(50% + .7px)),linear-gradient(to bottom right,transparent calc(50% - .7px),#000 50%,transparent calc(50% + .7px))}
 #page-gongmun .gm-dh{font-size:11px;color:#4caf8a;min-height:15px;margin-top:2px}#page-gongmun .gm-dh.bad{color:#ff6b6b}
 #page-gongmun .gm-warn{font-size:12px;color:#ff6b6b;margin:0 0 6px;min-height:0}
 #page-gongmun .gm-hint{font-size:11px;color:var(--muted);margin-top:5px;line-height:1.5}
@@ -674,14 +735,14 @@ body.light #page-gongmun .gm-scroll{background:#c9d0d8}
 `;
 
 function costRowsHtml() {
-  const k = scheme();
+  const k = isN(scheme()) ? 'FSSC' : scheme();
   return COSTS[k].map(c => `<div class="gm-cost"><span>${c[1]}</span><input type="text" inputmode="numeric" class="num" id="gm-c-${c[0]}" placeholder="금액"><input type="text" id="gm-n-${c[0]}" placeholder="비고 (선택)"></div>`).join('');
 }
 const onNum = e => { const n = numOf(e.target.value); e.target.value = n === null ? '' : fmtNum(n); updateSum(); renderPreview(); };
 function buildCostRows() {
   const keep = {}; document.querySelectorAll('#gm-costrows input').forEach(i => { keep[i.id] = i.value; });
   $('gm-costrows').innerHTML = costRowsHtml();
-  COSTS[scheme()].forEach(c => {
+  COSTS[isN(scheme()) ? 'FSSC' : scheme()].forEach(c => {
     $('gm-c-' + c[0]).addEventListener('input', onNum);
     $('gm-n-' + c[0]).addEventListener('input', renderPreview);
     ['gm-c-', 'gm-n-'].forEach(pf => { if (keep[pf + c[0]] !== undefined) $(pf + c[0]).value = keep[pf + c[0]]; });
@@ -691,7 +752,7 @@ function buildCostRows() {
 function updateSum() {
   let s = 0;
   if (costMode() === 'total') s = numOf($('gm-c-sub').value) || 0;
-  else COSTS[scheme()].forEach(c => { const n = numOf($('gm-c-' + c[0]).value); if (n) s += n; });
+  else COSTS[isN(scheme()) ? 'FSSC' : scheme()].forEach(c => { const n = numOf($('gm-c-' + c[0]).value); if (n) s += n; });
   $('gm-sub').textContent = won(s); $('gm-tot').textContent = won(Math.round(s * 1.1));
 }
 function applyMode() {
@@ -723,6 +784,14 @@ function companyPick() {
   renderPreview();
 }
 
+function applyType() {
+  const n = isN(scheme());
+  $('gm-audit').style.display = n ? 'none' : '';
+  $('gm-notice').style.display = n ? '' : 'none';
+  if (!n) buildCostRows();
+  fillNoticeSelects();
+}
+
 function buildUI() {
   const st = document.createElement('style'); st.textContent = CSS; document.head.appendChild(st);
   const t = new Date(), todayStr = t.getFullYear() + '-' + pad2(t.getMonth() + 1) + '-' + pad2(t.getDate());
@@ -734,20 +803,28 @@ function buildUI() {
         <summary>양식 등록 <span id="gm-tpl-sum" style="font-weight:400;color:var(--muted)"></span></summary>
         <div class="gm-hint" style="margin-bottom:8px">Word 양식(.docx)을 한 번만 등록하면 팀 전체가 같이 씁니다. 양식은 로그인한 사람만 볼 수 있는 Firestore에 저장되고, 공개 저장소(GitHub)에는 올라가지 않습니다. 양식이 바뀌면 다시 선택해 교체하세요.</div>
         <div class="gm-tpls">
-        <div class="gm-tpl"><span class="nm">FSSC 22000 Ver 6</span><span class="gm-st" id="gm-st-FSSC">미등록</span><input type="file" id="gm-f-FSSC" accept=".docx" hidden><button class="tbtn" type="button" data-gm-pick="FSSC">파일 선택</button></div>
-        <div class="gm-tpl"><span class="nm">ISO 22000:2018</span><span class="gm-st" id="gm-st-ISO">미등록</span><input type="file" id="gm-f-ISO" accept=".docx" hidden><button class="tbtn" type="button" data-gm-pick="ISO">파일 선택</button></div>
+        <div class="gm-tpl"><span class="nm">FSSC 심사공문</span><span class="gm-st" id="gm-st-FSSC">미등록</span><input type="file" id="gm-f-FSSC" accept=".docx" hidden><button class="tbtn" type="button" data-gm-pick="FSSC">파일 선택</button></div>
+        <div class="gm-tpl"><span class="nm">ISO 심사공문</span><span class="gm-st" id="gm-st-ISO">미등록</span><input type="file" id="gm-f-ISO" accept=".docx" hidden><button class="tbtn" type="button" data-gm-pick="ISO">파일 선택</button></div>
+        <div class="gm-tpl"><span class="nm">정지 공문</span><span class="gm-st" id="gm-st-SUSP">미등록</span><input type="file" id="gm-f-SUSP" accept=".docx" hidden><button class="tbtn" type="button" data-gm-pick="SUSP">파일 선택</button></div>
+        <div class="gm-tpl"><span class="nm">철회 공문</span><span class="gm-st" id="gm-st-WITH">미등록</span><input type="file" id="gm-f-WITH" accept=".docx" hidden><button class="tbtn" type="button" data-gm-pick="WITH">파일 선택</button></div>
         </div>
       </details>
       <div class="gm-card">
+        <h3>공문 종류</h3>
+        <div class="gm-seg">
+          <label><input type="radio" name="gm-scheme" value="FSSC" checked><span>FSSC 심사공문</span></label>
+          <label><input type="radio" name="gm-scheme" value="ISO"><span>ISO 심사공문</span></label>
+          <label><input type="radio" name="gm-scheme" value="SUSP"><span>정지 공문</span></label>
+          <label><input type="radio" name="gm-scheme" value="WITH"><span>철회 공문</span></label>
+        </div>
+      </div>
+      <div id="gm-audit">
+      <div class="gm-card">
         <h3>공문 정보</h3>
         <div class="gm-g">
-          <div class="gm-f"><label class="gm-l">스킴</label>
-            <div class="gm-seg">
-              <label><input type="radio" name="gm-scheme" value="FSSC" checked><span>FSSC 22000 Ver 6</span></label>
-              <label><input type="radio" name="gm-scheme" value="ISO"><span>ISO 22000:2018</span></label>
-            </div></div>
           <div><label class="gm-l" for="gm-date">발행일 (우측 상단 날짜)</label><input type="text" id="gm-date" value="${todayStr}" autocomplete="off"><div class="gm-dh" id="gm-h-date"></div></div>
           <div><label class="gm-l" for="gm-docno">문서번호</label><input type="text" id="gm-docno" placeholder="GIC-260000-100"></div>
+          <div><label class="gm-l" for="gm-atype">심사 구분 (파일 이름용)</label><input type="text" id="gm-atype" placeholder="SA, SA2 …"></div>
           <div class="gm-f"><label class="gm-l" for="gm-company">회사명 (수신에도 같이 들어갑니다)</label><input type="text" id="gm-company" list="gm-comp-list" autocomplete="off"><datalist id="gm-comp-list"></datalist>
             <div class="gm-hint" id="gm-comp-hint"></div></div>
           <div class="gm-f"><label class="gm-l" for="gm-job">잡넘버</label><input type="text" id="gm-job"></div>
@@ -770,19 +847,53 @@ function buildUI() {
       </div>
       <div class="gm-card">
         <h3>심사 정보</h3>
-        <div class="gm-stage-h">1단계</div>
+        <div class="gm-stage-h">심사일 (1단계)</div>
         <div class="gm-g">
           ${dateF('s1', '시작일')}${dateF('e1', '종료일 (하루면 비움)')}
           <div><label class="gm-l" for="gm-m1">심사 공수 (M/D)</label><input type="text" id="gm-m1" placeholder="2.0" autocomplete="off"></div>
           <div class="gm-f"><label class="gm-l" for="gm-r1">심사원 (여러 명은 쉼표로 구분)</label><input type="text" id="gm-r1" placeholder="홍길동"></div>
         </div>
-        <div class="gm-stage-h" style="margin-top:12px">2단계 (없으면 비움)</div>
+        <div class="gm-stage-h" style="margin-top:12px">2단계 (있을 때만 · 입력하면 공문에 1단계/2단계로 표기)</div>
         <div class="gm-g">
           ${dateF('s2', '시작일')}${dateF('e2', '종료일')}
           <div><label class="gm-l" for="gm-m2">심사 공수 (M/D)</label><input type="text" id="gm-m2" placeholder="1.0" autocomplete="off"></div>
           <div class="gm-f"><label class="gm-l" for="gm-r2">심사원</label><input type="text" id="gm-r2" placeholder="홍길동, 김철수"></div>
         </div>
         <div class="gm-hint">날짜는 12/7 처럼 월/일만 입력해도 됩니다. 공문에는 항상 2026-12-07 (2.0M/D) 형식으로 나오고, 시작일과 종료일이 같거나 종료일이 비어 있으면 시작일만 표기됩니다.</div>
+      </div>
+      </div>
+      <div id="gm-notice" style="display:none">
+      <div class="gm-card">
+        <h3>인증 정보</h3>
+        <div class="gm-g">
+          <div class="gm-f"><label class="gm-l" for="gn-company">조직명</label><input type="text" id="gn-company" list="gm-comp-list" autocomplete="off"></div>
+          <div class="gm-f"><label class="gm-l" for="gn-addr">주소</label><textarea id="gn-addr" style="min-height:40px"></textarea></div>
+          <div class="gm-f"><label class="gm-l" for="gn-phone">연락처</label><input type="text" id="gn-phone"></div>
+          <div class="gm-f"><label class="gm-l" for="gn-std">해당 표준</label><input type="text" id="gn-std" list="gn-std-list" placeholder="FSSC 22000 Ver 6"><datalist id="gn-std-list"><option value="FSSC 22000 Ver 6"></option><option value="ISO 22000:2018"></option></datalist></div>
+          <div><label class="gm-l" for="gn-certno">인증 번호</label><input type="text" id="gn-certno"></div>
+          ${dateF('certdate', '인증서 발행일', '2025-03-04').replace(/gm-certdate/g, 'gn-certdate').replace('gm-h-certdate', 'gn-h-certdate')}
+        </div>
+      </div>
+      <div class="gm-card">
+        <h3>처리 내용</h3>
+        <div class="gm-g">
+          ${dateF('actdate', '정지일 / 철회일', '12/7 또는 2026-12-07').replace(/gm-actdate/g, 'gn-actdate').replace('gm-h-actdate', 'gn-h-actdate')}
+          <div></div>
+          <div class="gm-f"><label class="gm-l" for="gn-reason">사유 (양식의 선택 목록)</label><select id="gn-reason"></select></div>
+          <div class="gm-f"><label class="gm-l" for="gn-reasonetc">사유 · 기타 (직접 입력, 없으면 비움)</label><input type="text" id="gn-reasonetc"></div>
+          <div class="gm-f"><label class="gm-l" for="gn-action">활동 (양식의 선택 목록)</label><select id="gn-action"></select></div>
+          <div class="gm-f"><label class="gm-l" for="gn-actionetc">활동 · 기타 (직접 입력, 없으면 비움)</label><input type="text" id="gn-actionetc"></div>
+        </div>
+        <div class="gm-hint">선택하지 않은 줄은 공문에서 삭제됩니다. 처리 구분(정지/철회)과 체크 표시는 공문 종류에 맞게 자동으로 들어갑니다.</div>
+      </div>
+      <div class="gm-card">
+        <h3>문서 정보</h3>
+        <div class="gm-g">
+          ${dateF('docdate', '공문 날짜 (장소 및 날짜)', '12/7 또는 2026-12-07').replace(/gm-docdate/g, 'gn-docdate').replace('gm-h-docdate', 'gn-h-docdate').replace('id="gn-docdate"', `id="gn-docdate" value="${todayStr}"`)}
+          <div><label class="gm-l" for="gn-seq">관리번호 일련번호</label><input type="text" id="gn-seq" value="001"><div class="gm-dh" id="gn-h-mgmt"></div></div>
+          <div class="gm-f"><label class="gm-l" for="gn-writer">작성자</label><input type="text" id="gn-writer"></div>
+        </div>
+      </div>
       </div>
       <div class="gm-btns">
         <button class="tbtn pri" id="gm-pdf" type="button">📄 PDF로 받기</button>
@@ -802,14 +913,15 @@ function buildUI() {
   root.addEventListener('input', e => {
     if (e.target.id === 'gm-c-sub') { onNum(e); return; }
     if (e.target.id === 'gm-company') companyPick();
-    if (e.target.id && ids.test(e.target.id)) renderPreview();
+    if (e.target.id && (ids.test(e.target.id) || e.target.id.indexOf('gn-') === 0)) renderPreview();
   });
-  document.querySelectorAll('input[name="gm-scheme"]').forEach(r => r.addEventListener('change', () => { buildCostRows(); renderPreview(); }));
+  root.addEventListener('change', e => { if (e.target.tagName === 'SELECT') renderPreview(); });
+  document.querySelectorAll('input[name="gm-scheme"]').forEach(r => r.addEventListener('change', () => { applyType(); renderPreview(); }));
   document.querySelectorAll('input[name="gm-cm"]').forEach(r => r.addEventListener('change', () => { applyMode(); renderPreview(); }));
   $('gm-pdf').addEventListener('click', downloadPdf);
   $('gm-word').addEventListener('click', downloadWord);
   $('gm-tpl-card').addEventListener('toggle', e => { e.target.dataset.touched = '1'; });
-  ['FSSC', 'ISO'].forEach(k => {
+  ALL.forEach(k => {
     root.querySelector('[data-gm-pick="' + k + '"]').addEventListener('click', () => $('gm-f-' + k).click());
     $('gm-f-' + k).addEventListener('change', e => { const f = e.target.files[0]; if (f) registerTpl(k, f); e.target.value = ''; });
   });
