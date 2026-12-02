@@ -896,8 +896,6 @@ export function calcSelectAdmin(ti,type,amt){
 
 export function calcMD(delta){
   calcMDVal=Math.max(0.5,calcMDVal+delta);
-  // 3.5 이상은 4.0으로 반올림
-  if(calcMDVal>=3.5&&calcMDVal<4.0)calcMDVal=4.0;
   document.getElementById('calc-md-val').textContent=calcMDVal.toFixed(1);
   calcUpdate();
 }
